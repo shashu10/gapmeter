@@ -23,7 +23,9 @@ The first v0.1 vertical slice is working:
   `grep`);
 - measurable tool-recovery, context, and budget policies plus no-op baselines;
 - one canonical YAML agent spec compiled into model prompts and instruction
-  files.
+  files;
+- a local `run` command that connects a profile, the real tool loop, isolated
+  Git checkpoints, cost limits, and replayable traces.
 
 The Harbor runner, headless session server, matrix reports, and published
 benchmark rows remain under construction. No benchmark claims are published
@@ -45,9 +47,15 @@ Useful commands:
 
 ```sh
 npx bun src/cli.ts doctor
+npx bun src/cli.ts run --workspace ../snake-game --init \
+  "Build a playable Snake game using HTML, CSS, and JavaScript."
 npx bun src/cli.ts trace path/to/run.jsonl
 npx bun src/cli.ts compile-spec spec.yaml --out generated-instructions
 ```
+
+The run command reads provider credentials from environment variables only.
+For the complete Anthropic walkthrough and safety boundaries, see
+[docs/running.md](docs/running.md).
 
 The checked-in adapter tests use mock HTTP responses and never require provider
 keys. Live credentials are read only from the environment variable named by a
@@ -61,6 +69,7 @@ inside Harbor containers. See [docs/security.md](docs/security.md).
 
 ```text
 src/kernel/       trace, blobs, replay, checkpoints, run loop
+src/run/          local run service and Git workspace preparation
 src/engines/      compatible provider adapters and TOML registry
 src/tools/        the five jailed tools
 src/policies/     policy implementations and no-op matrix baselines
