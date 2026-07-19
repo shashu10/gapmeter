@@ -1,0 +1,115 @@
+import { lstat, mkdir, rm } from "node:fs/promises";
+import { dirname, join } from "node:path";
+import { createId } from "./id.ts";
+
+interface GitResult {
+  exitCode: number;
+  stdout: string;
+  stderr: string;
+}
+
+async function runGit(workspace: string, args: readonly string[], env: Record<string, string | undefined> = {}): Promise<GitResult> {
+  const process = Bun.spawn(["git", ...args], {
+    cwd: workspace,
+    env: { ...Bun.env, ...env },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(process.stdout).text(),
+    new Response(process.stderr).text(),
+    process.exited,
+  ]);
+  return { exitCode, stdout: stdout.trim(), stderr: stderr.trim() };
+}
+
+async function requireGit(workspace: string, args: readonly string[], env: Record<string, string | undefined> = {}): Promise<string> {
+  const result = await runGit(workspace, args, env);
+  if (result.exitCode !== 0) {
+    throw new Error(`git ${args[0] ?? "command"} failed: ${result.stderr || result.stdout}`);
+  }
+  return result.stdout;
+}
+
+async function resolveCommit(workspace: string, revision: string): Promise<string | undefined> {
+  const result = await runGit(workspace, ["rev-parse", "--verify", "--quiet", `${revision}^{commit}`]);
+  return result.exitCode === 0 ? result.stdout : undefined;
+}
+
+export interface Checkpoint {
+  eventSeq: number;
+  gitCommit: string;
+  gitRef: string;
+}
+
+export class GitCheckpointManager {
+  readonly workspace: string;
+  readonly runId: string;
+  readonly ref: string;
+  readonly #indexDirectory: string;
+
+  constructor(options: { workspace: string; runId: string; dataDirectory: string }) {
+    this.workspace = options.workspace;
+    this.runId = options.runId;
+    this.ref = `refs/agentkernel/${options.runId}`;
+    this.#indexDirectory = join(options.dataDirectory, "indexes");
+  }
+
+  async create(eventSeq: number): Promise<Checkpoint> {
+    if (!Number.isSafeInteger(eventSeq) || eventSeq < 0) {
+      throw new RangeError("Checkpoint eventSeq must be a non-negative integer");
+    }
+    await requireGit(this.workspace, ["rev-parse", "--show-toplevel"]);
+    await mkdir(this.#indexDirectory, { recursive: true });
+
+    const indexPath = join(this.#indexDirectory, `${this.runId}-${createId()}.index`);
+    const indexEnv = { GIT_INDEX_FILE: indexPath };
+    const previous = await resolveCommit(this.workspace, this.ref);
+    const head = previous ?? (await resolveCommit(this.workspace, "HEAD"));
+
+    try {
+      if (head === undefined) {
+        await requireGit(this.workspace, ["read-tree", "--empty"], indexEnv);
+      } else {
+        await requireGit(this.workspace, ["read-tree", head], indexEnv);
+      }
+      await requireGit(this.workspace, ["add", "-A", "--", "."], indexEnv);
+      const tree = await requireGit(this.workspace, ["write-tree"], indexEnv);
+
+      const parentArgs = head === undefined ? [] : ["-p", head];
+      const commit = await requireGit(
+        this.workspace,
+        ["commit-tree", tree, ...parentArgs, "-m", `gapmeter checkpoint ${this.runId}@${eventSeq}`],
+        {
+          GIT_AUTHOR_NAME: "Gapmeter",
+          GIT_AUTHOR_EMAIL: "checkpoint@gapmeter.local",
+          GIT_COMMITTER_NAME: "Gapmeter",
+          GIT_COMMITTER_EMAIL: "checkpoint@gapmeter.local",
+        },
+      );
+
+      if (previous === undefined) {
+        await requireGit(this.workspace, ["update-ref", this.ref, commit]);
+      } else {
+        await requireGit(this.workspace, ["update-ref", this.ref, commit, previous]);
+      }
+
+      return { eventSeq, gitCommit: commit, gitRef: this.ref };
+    } finally {
+      await rm(indexPath, { force: true }).catch(() => undefined);
+      await rm(`${indexPath}.lock`, { force: true }).catch(() => undefined);
+    }
+  }
+
+  async restoreToNewWorktree(checkpoint: Checkpoint, targetDirectory: string): Promise<void> {
+    try {
+      await lstat(targetDirectory);
+      throw new Error(`Refusing to restore into existing path: ${targetDirectory}`);
+    } catch (error) {
+      if (!(error instanceof Error) || !("code" in error) || error.code !== "ENOENT") throw error;
+    }
+
+    await mkdir(dirname(targetDirectory), { recursive: true });
+    await requireGit(this.workspace, ["worktree", "add", "--detach", targetDirectory, checkpoint.gitCommit]);
+  }
+}
