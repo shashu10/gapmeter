@@ -4,5 +4,6 @@ export * from "./canonical.ts";
 export * from "./checkpoint.ts";
 export * from "./events.ts";
 export * from "./id.ts";
+export * from "./replay.ts";
 export * from "./run.ts";
 export * from "./trace.ts";
