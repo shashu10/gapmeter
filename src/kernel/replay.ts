@@ -239,6 +239,25 @@ export async function replayDeterministically(options: DeterministicReplayOption
   const engine = new RecordedEngine({ id: start.payload.engine, model: start.payload.model, tape, blobs: sourceBlobs });
   const tools = recordedTools(options.tools, tape, sourceBlobs);
   const recordedTurns = source.filter((event) => event.type === "turn.start").length;
+  const recordedBudgetTick = source.find((event) => event.type === "budget.tick")?.payload;
+  const tickCap = typeof recordedBudgetTick === "object"
+    && recordedBudgetTick !== null
+    && "capUsd" in recordedBudgetTick
+    && typeof recordedBudgetTick.capUsd === "number"
+    && recordedBudgetTick.capUsd !== Number.MAX_SAFE_INTEGER
+    ? recordedBudgetTick.capUsd
+    : undefined;
+  const recordedBudgetExceeded = source.find((event) => event.type === "budget.exceeded")?.payload;
+  const exceededCap = typeof recordedBudgetExceeded === "object"
+    && recordedBudgetExceeded !== null
+    && "kind" in recordedBudgetExceeded
+    && recordedBudgetExceeded.kind === "run_usd"
+    && "limit" in recordedBudgetExceeded
+    && typeof recordedBudgetExceeded.limit === "number"
+    ? recordedBudgetExceeded.limit
+    : undefined;
+  // A run may crash after recording budget.exceeded but before its first tick.
+  const maxUsd = tickCap ?? exceededCap;
   const hasSignalBoundaryAbort = source.some((event) => {
     if (event.type !== "run.end") return false;
     const payload = event.payload as EventPayload<"run.end">;
@@ -258,8 +277,10 @@ export async function replayDeterministically(options: DeterministicReplayOption
     instruction,
     params: (firstRequest?.payload.params ?? {}) as GenParams,
     maxTurns,
+    ...(maxUsd === undefined ? {} : { maxUsd }),
     costForResponse: () => tape.peek("model.response").cost ?? {},
     signal: replayAbort.signal,
+    shouldEmitBudgetTick: () => tape.nextType === "budget.tick",
     ...(checkpointManager === undefined ? {} : { checkpointManager }),
   });
   const run = await runner.run();

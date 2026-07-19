@@ -35,6 +35,10 @@ export interface AgentRunnerOptions {
   pricing?: ModelPricing;
   costForResponse?: (response: ChatResponse) => Cost;
   maxTurns?: number;
+  maxUsd?: number;
+  allowNetwork?: boolean;
+  /** Replay hook for traces that crossed a crash boundary before accounting was appended. */
+  shouldEmitBudgetTick?: () => boolean;
   checkpointManager?: CheckpointProvider;
   signal?: AbortSignal;
 }
@@ -47,6 +51,8 @@ export interface AgentRunResult {
 }
 
 export const SIGNAL_ABORT_REASON = "Run aborted by signal";
+export const OUTPUT_LIMIT_REASON = "Model stopped at its output-token limit before completing the task";
+const RUN_COST_LIMIT_STOP_REASON = "budget_exceeded";
 
 /** Internal replay-safe marker for an engine request that ended by cancellation. */
 export class AgentAbortError extends Error {
@@ -169,6 +175,7 @@ async function reconstructAgentState(
   let lastTurn = 0;
   let responseSeen = false;
   let responseText: string | undefined;
+  let responseStopReason: string | undefined;
   let modelError: EventPayload<"model.error"> | undefined;
   let terminal: InitialAgentState["terminal"];
 
@@ -177,6 +184,7 @@ async function reconstructAgentState(
       case "turn.start":
         responseSeen = false;
         responseText = undefined;
+        responseStopReason = undefined;
         modelError = undefined;
         terminal = undefined;
         break;
@@ -184,6 +192,7 @@ async function reconstructAgentState(
         const payload = event.payload as EventPayload<"model.response">;
         responseSeen = true;
         responseText = await storedText(session, payload.text);
+        responseStopReason = payload.stopReason;
         const encoded = await storedText(session, payload.assistantMessage);
         if (encoded !== undefined) {
           messages.push(parseStoredMessage(encoded));
@@ -224,6 +233,17 @@ async function reconstructAgentState(
       case "model.error":
         modelError = event.payload as EventPayload<"model.error">;
         break;
+      case "budget.exceeded": {
+        const payload = event.payload as EventPayload<"budget.exceeded">;
+        terminal = {
+          status: "aborted",
+          turns: lastTurn,
+          reason: payload.kind === "run_usd"
+            ? budgetExceededReason(payload.observed, payload.limit)
+            : `Budget ${payload.kind} exceeded: ${payload.observed} > ${payload.limit}`,
+        };
+        break;
+      }
       case "turn.end": {
         const payload = event.payload as EventPayload<"turn.end">;
         lastTurn = Math.max(lastTurn, payload.turn);
@@ -235,10 +255,21 @@ async function reconstructAgentState(
             turns: payload.turn,
             reason: modelError.message,
           };
+        } else if (payload.stopReason === RUN_COST_LIMIT_STOP_REASON) {
+          // A crash can occur after the terminal turn boundary but before the
+          // final run.end. Preserve the halt instead of mistaking the zero
+          // executed tools for a successful text-only response.
+          const reason = terminal?.status === "aborted" ? terminal.reason : undefined;
+          terminal = {
+            status: "aborted",
+            turns: payload.turn,
+            reason: reason ?? "Run cost limit exceeded before requested tools were executed",
+          };
         } else if (responseSeen && payload.toolCalls === 0) {
           terminal = {
-            status: "completed",
+            status: responseStopReason === "max_tokens" ? "aborted" : "completed",
             turns: payload.turn,
+            ...(responseStopReason === "max_tokens" ? { reason: OUTPUT_LIMIT_REASON } : {}),
             ...(responseText === undefined ? {} : { text: responseText }),
           };
         }
@@ -266,6 +297,10 @@ function abortReason(error: unknown, signal: AbortSignal | undefined): string {
   return readableError(error) || "Model request aborted";
 }
 
+function budgetExceededReason(observed: number, limit: number): string {
+  return `Run cost $${observed.toFixed(6)} exceeded the $${limit.toFixed(2)} cap`;
+}
+
 export class AgentRunner {
   readonly #options: AgentRunnerOptions;
   readonly #definitions: Map<string, ToolDefinition>;
@@ -273,6 +308,14 @@ export class AgentRunner {
   readonly #ledger = new ToolIntentLedger<PriorToolResult>();
 
   constructor(options: AgentRunnerOptions) {
+    const maxTurns = options.maxTurns ?? 40;
+    if (!Number.isInteger(maxTurns) || maxTurns < 1) throw new RangeError("maxTurns must be a positive integer");
+    if (options.maxUsd !== undefined && (!Number.isFinite(options.maxUsd) || options.maxUsd < 0)) {
+      throw new RangeError("maxUsd must be a finite non-negative number");
+    }
+    if (options.workspace !== options.session.workspace) {
+      throw new Error("AgentRunner workspace must match the RunSession workspace");
+    }
     this.#options = options;
     this.#definitions = new Map(options.tools.map((tool) => [tool.name, tool]));
     if (this.#definitions.size !== options.tools.length) throw new Error("Tool names must be unique");
@@ -282,8 +325,16 @@ export class AgentRunner {
   async run(): Promise<AgentRunResult> {
     const { session, engine } = this.#options;
     const maxTurns = this.#options.maxTurns ?? 40;
+    const maxUsd = this.#options.maxUsd;
     const params = this.#options.params ?? {};
     const trace = await readTraceFile(session.writer.path);
+    // A resumed process must inherit the spend already recorded in the trace.
+    // Summing response costs also covers a crash after turn.end but before its
+    // accounting tick was appended.
+    let runUsd = trace.reduce(
+      (total, event) => total + (event.type === "model.response" ? event.cost?.usd ?? 0 : 0),
+      0,
+    );
     const resumed = trace.at(-1)?.type === "run.resume";
     const initial = resumed
       ? await reconstructAgentState(session, trace, this.#options.instruction)
@@ -333,21 +384,37 @@ export class AgentRunner {
           type: "model.error",
           payload: { message, retriable: false, ...(aborted ? { aborted: true } : {}) },
         });
-        await this.#endTurn(turn, aborted ? "aborted" : "model_error", 0);
+        await this.#endTurn(turn, aborted ? "aborted" : "model_error", 0, 0, runUsd);
         await session.end(aborted ? "aborted" : "failed", message);
         return { runId: session.id, status: aborted ? "aborted" : "failed", turns: turn };
       }
 
-      await session.bus.emit({
+      const modelEvent = await session.bus.emit({
         type: "model.response",
         payload: await responsePayload(session, response),
         cost: this.#options.costForResponse?.(response) ?? priceUsage(response.usage, this.#options.pricing),
       });
+      const turnUsd = modelEvent.cost?.usd ?? 0;
+      runUsd += turnUsd;
       messages.push(response.assistantMessage ?? assistantMessage(response));
 
       const calls = response.toolCalls ?? [];
+      if (maxUsd !== undefined && runUsd > maxUsd) {
+        const reason = budgetExceededReason(runUsd, maxUsd);
+        await session.bus.emit({
+          type: "budget.exceeded",
+          payload: { kind: "run_usd", limit: maxUsd, observed: runUsd },
+        });
+        await this.#endTurn(turn, RUN_COST_LIMIT_STOP_REASON, 0, turnUsd, runUsd);
+        await session.end("aborted", reason);
+        return { runId: session.id, status: "aborted", turns: turn };
+      }
       if (calls.length === 0) {
-        await this.#endTurn(turn, response.stopReason, 0);
+        await this.#endTurn(turn, response.stopReason, 0, turnUsd, runUsd);
+        if (response.stopReason === "max_tokens") {
+          await session.end("aborted", OUTPUT_LIMIT_REASON);
+          return { runId: session.id, status: "aborted", turns: turn, text: response.text };
+        }
         await session.end("completed");
         return { runId: session.id, status: "completed", turns: turn, text: response.text };
       }
@@ -363,17 +430,33 @@ export class AgentRunner {
         });
       }
       messages.push({ role: "user", content: toolResults });
-      await this.#endTurn(turn, response.stopReason, calls.length);
+      await this.#endTurn(turn, response.stopReason, calls.length, turnUsd, runUsd);
     }
 
     await session.end("aborted", `Maximum turn count (${maxTurns}) reached`);
     return { runId: session.id, status: "aborted", turns: maxTurns };
   }
 
-  async #endTurn(turn: number, stopReason: string, toolCalls: number): Promise<void> {
+  async #endTurn(
+    turn: number,
+    stopReason: string,
+    toolCalls: number,
+    turnUsd: number,
+    runUsd: number,
+  ): Promise<void> {
     const { session, checkpointManager } = this.#options;
     await session.endTurn(turn, stopReason, toolCalls);
     if (checkpointManager !== undefined) await session.checkpoint(checkpointManager);
+    if (this.#options.shouldEmitBudgetTick?.() === false) return;
+    await session.bus.emit({
+      type: "budget.tick",
+      payload: {
+        turnUsd,
+        runUsd,
+        capUsd: this.#options.maxUsd ?? Number.MAX_SAFE_INTEGER,
+        byTool: {},
+      },
+    });
   }
 
   async #executeTool(call: { name: string; argsJson: string; callId: string }, planStepId: number): Promise<{ output: string; isError: boolean }> {
@@ -459,8 +542,9 @@ export class AgentRunner {
     }
 
     const context: ToolExecutionContext = {
-      workspace: this.#options.workspace,
+      workspace: session.workspace,
       signal: this.#options.signal,
+      allowNetwork: this.#options.allowNetwork ?? false,
     };
     const started = performance.now();
     try {

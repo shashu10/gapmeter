@@ -24,7 +24,10 @@ function payloadOf<T extends EventType>(event: KernelEvent): EventPayload<T> {
 
 function isSafeResumeBoundary(events: readonly KernelEvent[]): boolean {
   let index = events.length - 1;
-  while (index > 0 && ["run.pause", "run.resume"].includes(events[index]?.type ?? "")) index -= 1;
+  while (
+    index > 0
+    && ["run.pause", "run.resume", "budget.tick"].includes(events[index]?.type ?? "")
+  ) index -= 1;
   const boundary = events[index];
   if (!boundary) return false;
   if (boundary.type === "run.start" || boundary.type === "turn.end") return true;

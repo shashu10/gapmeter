@@ -8,10 +8,28 @@ interface GitResult {
   stderr: string;
 }
 
+const GIT_PROCESS_ENVIRONMENT = ["PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR"] as const;
+
+function gitEnvironment(overrides: Record<string, string | undefined>): Record<string, string | undefined> {
+  const environment: Record<string, string | undefined> = {
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: process.platform === "win32" ? "NUL" : "/dev/null",
+    GIT_TERMINAL_PROMPT: "0",
+  };
+  for (const name of GIT_PROCESS_ENVIRONMENT) {
+    const value = Bun.env[name];
+    if (value !== undefined) environment[name] = value;
+  }
+  return { ...environment, ...overrides };
+}
+
 async function runGit(workspace: string, args: readonly string[], env: Record<string, string | undefined> = {}): Promise<GitResult> {
   const process = Bun.spawn(["git", ...args], {
     cwd: workspace,
-    env: { ...Bun.env, ...env },
+    // Do not expose provider credentials to Git filters or hooks. Repository
+    // selectors are also excluded; only explicit private-index and author
+    // overrides from this module are admitted.
+    env: gitEnvironment(env),
     stdout: "pipe",
     stderr: "pipe",
   });

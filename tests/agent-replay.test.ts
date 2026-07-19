@@ -424,6 +424,122 @@ describe("agent loop deterministic replay", () => {
     expect((await readTraceFile(replay.tracePath)).map(semanticEvent)).toEqual(sourceEvents.map(semanticEvent));
   });
 
+  test("preserves cumulative cost across a safe resume boundary", async () => {
+    const sourceData = await temporaryDirectory("gapmeter-budget-resume-source-");
+    const targetData = await temporaryDirectory("gapmeter-budget-resume-replay-");
+    const workspace = await temporaryDirectory("gapmeter-budget-resume-workspace-");
+    let liveToolCalls = 0;
+    const inspectTool = defineTool({
+      name: "inspect",
+      description: "Return one deterministic observation.",
+      sideEffect: "none",
+      inputSchema: z.object({}).strict(),
+      execute: async () => {
+        liveToolCalls += 1;
+        return { output: "observation", metadata: { durationMs: 1 } };
+      },
+    });
+    let liveEngineCalls = 0;
+    const engine: Engine = {
+      id: "budget-resume-script",
+      model: "budget-resume-script-1",
+      async chat() {
+        liveEngineCalls += 1;
+        if (liveEngineCalls === 1) {
+          return {
+            toolCalls: [{ name: "inspect", argsJson: "{}", callId: "inspect-1" }],
+            usage: { inputTokens: 4, outputTokens: 2 },
+            stopReason: "tool_use",
+            raw: { turn: 1 },
+          };
+        }
+        return {
+          text: "This answer crosses the cumulative cap.",
+          usage: { inputTokens: 5, outputTokens: 3 },
+          stopReason: "end_turn",
+          raw: { turn: 2 },
+        };
+      },
+    };
+    const responseCost = (response: ChatResponse) => ({
+      inputTokens: response.usage.inputTokens,
+      outputTokens: response.usage.outputTokens,
+      usd: 0.5,
+    });
+    const session = await RunSession.create({
+      dataDirectory: sourceData,
+      instruction: "Inspect once, then answer.",
+      engine: engine.id,
+      model: engine.model,
+      workspace,
+    });
+    let crashInjected = false;
+    session.bus.subscribe("budget.tick", () => {
+      if (crashInjected) return;
+      crashInjected = true;
+      throw new Error("simulated crash after durable budget accounting");
+    });
+
+    await expect(new AgentRunner({
+      session,
+      engine,
+      tools: [inspectTool],
+      workspace,
+      system: "Inspect, then answer.",
+      instruction: "Inspect once, then answer.",
+      maxTurns: 3,
+      maxUsd: 0.75,
+      costForResponse: responseCost,
+    }).run()).rejects.toThrow("simulated crash after durable budget accounting");
+    expect(liveEngineCalls).toBe(1);
+    expect(liveToolCalls).toBe(1);
+    const crashedEvents = await readTraceFile(session.writer.path);
+    expect(crashedEvents.at(-1)?.type).toBe("budget.tick");
+    expect(crashedEvents.at(-1)?.payload).toMatchObject({ turnUsd: 0.5, runUsd: 0.5, capUsd: 0.75 });
+
+    const resumed = await RunSession.resume(session.writer.path);
+    const resumedRun = await new AgentRunner({
+      session: resumed,
+      engine,
+      tools: [inspectTool],
+      workspace: resumed.workspace,
+      system: "Inspect, then answer.",
+      instruction: "Inspect once, then answer.",
+      maxTurns: 3,
+      maxUsd: 0.75,
+      costForResponse: responseCost,
+    }).run();
+    expect(resumedRun).toMatchObject({ status: "aborted", turns: 2 });
+    expect(liveEngineCalls).toBe(2);
+    expect(liveToolCalls).toBe(1);
+
+    const sourceEvents = await readTraceFile(session.writer.path);
+    const budgetTicks = sourceEvents.filter((event) => event.type === "budget.tick");
+    expect(budgetTicks.map((event) => event.payload)).toEqual([
+      { turnUsd: 0.5, runUsd: 0.5, capUsd: 0.75, byTool: {} },
+      { turnUsd: 0.5, runUsd: 1, capUsd: 0.75, byTool: {} },
+    ]);
+    expect(sourceEvents.find((event) => event.type === "budget.exceeded")?.payload).toEqual({
+      kind: "run_usd",
+      limit: 0.75,
+      observed: 1,
+    });
+    expect(sourceEvents.at(-1)?.payload).toEqual({
+      status: "aborted",
+      reason: "Run cost $1.000000 exceeded the $0.75 cap",
+    });
+
+    const replay = await replayDeterministically({
+      sourceTracePath: session.writer.path,
+      targetDataDirectory: targetData,
+      tools: [inspectTool],
+    });
+    expect(replay.run).toMatchObject({ status: "aborted", turns: 2 });
+    expect(liveEngineCalls).toBe(2);
+    expect(liveToolCalls).toBe(1);
+    expect((await readTraceFile(replay.tracePath)).map(semanticEvent)).toEqual(sourceEvents.map(semanticEvent));
+  });
+
   test("restores a safe checkpoint, rebuilds conversation state, and replays the resume boundary", async () => {
     const sourceData = await temporaryDirectory("gapmeter-resume-source-");
     const targetData = await temporaryDirectory("gapmeter-resume-replay-");
