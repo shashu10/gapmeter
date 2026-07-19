@@ -1,7 +1,7 @@
 import { dirname, join } from "node:path";
 import { BlobStore } from "./blob.ts";
 import { EventBus } from "./bus.ts";
-import { GitCheckpointManager, type Checkpoint } from "./checkpoint.ts";
+import type { Checkpoint, CheckpointProvider } from "./checkpoint.ts";
 import type { EventPayload, KernelEvent } from "./events.ts";
 import { createId } from "./id.ts";
 import { readTraceFile, TraceInvariantError, TraceWriter } from "./trace.ts";
@@ -104,7 +104,7 @@ export class RunSession {
     await this.writer.sync();
   }
 
-  async checkpoint(manager: GitCheckpointManager, eventSeq = this.writer.nextSeq - 1): Promise<Checkpoint> {
+  async checkpoint(manager: CheckpointProvider, eventSeq = this.writer.nextSeq - 1): Promise<Checkpoint> {
     if (manager.runId !== this.id) throw new TraceInvariantError("Checkpoint manager belongs to a different run");
     await this.writer.sync();
     const checkpoint = await manager.create(eventSeq);

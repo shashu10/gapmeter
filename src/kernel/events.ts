@@ -124,8 +124,13 @@ export const PayloadSchemas = {
     toolCalls: z.array(ToolCallSchema).optional(),
     stopReason: z.string().min(1),
     raw: BlobRefSchema.optional(),
+    assistantMessage: StoredContentSchema.optional(),
   }),
-  "model.error": additiveObject({ message: z.string(), retriable: z.boolean() }),
+  "model.error": additiveObject({
+    message: z.string(),
+    retriable: z.boolean(),
+    aborted: z.boolean().optional(),
+  }),
   "tool.call": additiveObject({
     callId: z.string().min(1),
     tool: z.string().min(1),
@@ -171,9 +176,9 @@ export const PayloadSchemas = {
 const KernelEventBaseSchema = z
   .object({
     schemaVersion: z.literal(SCHEMA_VERSION),
-    id: z.string().length(26),
-    runId: z.string().length(26),
-    parentRunId: z.string().length(26).optional(),
+    id: z.string().regex(/^[0-9A-HJKMNP-TV-Z]{26}$/),
+    runId: z.string().regex(/^[0-9A-HJKMNP-TV-Z]{26}$/),
+    parentRunId: z.string().regex(/^[0-9A-HJKMNP-TV-Z]{26}$/).optional(),
     seq: z.number().int().nonnegative(),
     ts: z.string().datetime(),
     type: EventTypeSchema,

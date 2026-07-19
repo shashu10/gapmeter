@@ -42,7 +42,13 @@ export interface Checkpoint {
   gitRef: string;
 }
 
-export class GitCheckpointManager {
+/** A source of immutable workspace checkpoints for a run. */
+export interface CheckpointProvider {
+  readonly runId: string;
+  create(eventSeq: number): Promise<Checkpoint>;
+}
+
+export class GitCheckpointManager implements CheckpointProvider {
   readonly workspace: string;
   readonly runId: string;
   readonly ref: string;
@@ -51,7 +57,7 @@ export class GitCheckpointManager {
   constructor(options: { workspace: string; runId: string; dataDirectory: string }) {
     this.workspace = options.workspace;
     this.runId = options.runId;
-    this.ref = `refs/agentkernel/${options.runId}`;
+    this.ref = `refs/gapmeter/${options.runId}`;
     this.#indexDirectory = join(options.dataDirectory, "indexes");
   }
 

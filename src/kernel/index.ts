@@ -1,4 +1,5 @@
 export * from "./blob.ts";
+export * from "./agent.ts";
 export * from "./bus.ts";
 export * from "./canonical.ts";
 export * from "./checkpoint.ts";

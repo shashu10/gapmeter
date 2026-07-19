@@ -1,6 +1,19 @@
+import { dirname, join } from "node:path";
+import type { ChatRequest, ChatResponse, Engine, GenParams, Msg } from "../engines/types.ts";
+import { ToolExecutionError, type ToolDefinition } from "../tools/types.ts";
+import {
+  AgentAbortError,
+  AgentRunner,
+  SIGNAL_ABORT_REASON,
+  type AgentRunResult,
+} from "./agent.ts";
+import { BlobStore } from "./blob.ts";
 import { canonicalJson } from "./canonical.ts";
-import type { EventPayload, EventType, KernelEvent } from "./events.ts";
+import type { Checkpoint, CheckpointProvider } from "./checkpoint.ts";
+import { StoredContentSchema, type EventPayload, type EventType, type KernelEvent, type StoredContent } from "./events.ts";
+import { RunSession } from "./run.ts";
 import { semanticEvent, validateTrace } from "./trace.ts";
+import { readTraceFile } from "./trace.ts";
 
 export class ReplayDivergenceError extends Error {
   readonly seq: number;
@@ -28,6 +41,10 @@ export class ReplayTape {
 
   get done(): boolean {
     return this.#cursor === this.#source.length;
+  }
+
+  get nextType(): EventType | undefined {
+    return this.#source[this.#cursor]?.type;
   }
 
   peek<T extends EventType>(type: T): KernelEvent<EventPayload<T>> {
@@ -58,4 +75,181 @@ export class ReplayTape {
     const next = this.#source[this.#cursor];
     if (next) throw new ReplayDivergenceError(next.seq, `replay ended before ${next.type}`);
   }
+}
+
+async function resolveStoredContent(store: BlobStore, content: StoredContent | undefined): Promise<string | undefined> {
+  if (content === undefined || typeof content === "string") return content;
+  return store.getText(content);
+}
+
+class RecordedEngine implements Engine {
+  readonly id: string;
+  readonly model: string;
+  readonly #tape: ReplayTape;
+  readonly #blobs: BlobStore;
+
+  constructor(options: { id: string; model: string; tape: ReplayTape; blobs: BlobStore }) {
+    this.id = options.id;
+    this.model = options.model;
+    this.#tape = options.tape;
+    this.#blobs = options.blobs;
+  }
+
+  async chat(_request: ChatRequest, _signal?: AbortSignal): Promise<ChatResponse> {
+    if (this.#tape.nextType === "model.error") {
+      const payload = this.#tape.peek("model.error").payload;
+      if (payload.aborted === true) throw new AgentAbortError(payload.message);
+      throw new Error(payload.message);
+    }
+    const event = this.#tape.peek("model.response");
+    const payload = event.payload;
+    const rawText = payload.raw === undefined ? undefined : await this.#blobs.getText(payload.raw);
+    const assistantMessageText = await resolveStoredContent(this.#blobs, payload.assistantMessage);
+    return {
+      text: await resolveStoredContent(this.#blobs, payload.text),
+      toolCalls: payload.toolCalls,
+      stopReason: payload.stopReason,
+      usage: {
+        inputTokens: event.cost?.inputTokens ?? 0,
+        outputTokens: event.cost?.outputTokens ?? 0,
+        ...(event.cost?.cacheReadTokens === undefined ? {} : { cacheReadTokens: event.cost.cacheReadTokens }),
+      },
+      raw: rawText === undefined ? null : JSON.parse(rawText),
+      ...(assistantMessageText === undefined
+        ? {}
+        : { assistantMessage: JSON.parse(assistantMessageText) as Msg }),
+    };
+  }
+}
+
+class RecordedCheckpointProvider implements CheckpointProvider {
+  readonly runId: string;
+  readonly #tape: ReplayTape;
+
+  constructor(runId: string, tape: ReplayTape) {
+    this.runId = runId;
+    this.#tape = tape;
+  }
+
+  async create(eventSeq: number): Promise<Checkpoint> {
+    const payload = this.#tape.peek("run.checkpoint").payload;
+    if (payload.eventSeq !== eventSeq) {
+      throw new ReplayDivergenceError(
+        this.#tape.cursor,
+        `checkpoint expected eventSeq ${payload.eventSeq}, received ${eventSeq}`,
+      );
+    }
+    return { ...payload };
+  }
+}
+
+function recordedTools(definitions: readonly ToolDefinition[], tape: ReplayTape, blobs: BlobStore): ToolDefinition[] {
+  return definitions.map((definition) => ({
+    ...definition,
+    execute: async () => {
+      if (tape.nextType === "tool.result") {
+        const payload = tape.peek("tool.result").payload;
+        const output = await resolveStoredContent(blobs, payload.output);
+        return { output: output ?? "", metadata: { durationMs: payload.durationMs } };
+      }
+
+      if (tape.nextType !== "tool.error") {
+        throw new ReplayDivergenceError(tape.cursor, `expected a recorded tool outcome, received ${tape.nextType ?? "end of trace"}`);
+      }
+      const errorEvent = tape.peek("tool.error");
+      throw new ToolExecutionError(errorEvent.payload.message, {
+        failureClass: errorEvent.payload.failureClass,
+        code: "RECORDED_TOOL_ERROR",
+        retriable: errorEvent.payload.retriable,
+      });
+    },
+  }));
+}
+
+export interface DeterministicReplayOptions {
+  sourceTracePath: string;
+  targetDataDirectory: string;
+  tools: readonly ToolDefinition[];
+}
+
+export interface DeterministicReplayResult {
+  tracePath: string;
+  run: AgentRunResult;
+}
+
+function isSignalBoundaryAbort(tape: ReplayTape): boolean {
+  if (tape.nextType !== "run.end") return false;
+  const payload = tape.peek("run.end").payload;
+  return payload.status === "aborted" && payload.reason === SIGNAL_ABORT_REASON;
+}
+
+export async function replayDeterministically(options: DeterministicReplayOptions): Promise<DeterministicReplayResult> {
+  const source = await readTraceFile(options.sourceTracePath);
+  const tape = new ReplayTape(source);
+  const start = tape.peek("run.start");
+  const sourceDataDirectory = dirname(dirname(options.sourceTracePath));
+  const sourceBlobs = new BlobStore(join(sourceDataDirectory, "blobs"));
+  const instruction = await resolveStoredContent(sourceBlobs, start.payload.instruction);
+  if (instruction === undefined) throw new ReplayDivergenceError(0, "run.start has no instruction");
+
+  const session = await RunSession.create({
+    dataDirectory: options.targetDataDirectory,
+    instruction,
+    engine: start.payload.engine,
+    model: start.payload.model,
+    workspace: start.payload.workspace,
+    resolvedConfig: start.payload.resolvedConfig,
+    toolSchemaVersion: start.payload.toolSchemaVersion,
+  });
+  const replayStart = (await readTraceFile(session.writer.path))[0];
+  if (!replayStart) throw new ReplayDivergenceError(0, "replay trace has no run.start");
+  tape.observe(replayStart);
+  const replayAbort = new AbortController();
+  const armSignalBoundaryAbort = (): void => {
+    if (!replayAbort.signal.aborted && isSignalBoundaryAbort(tape)) {
+      replayAbort.abort(new AgentAbortError(SIGNAL_ABORT_REASON));
+    }
+  };
+  armSignalBoundaryAbort();
+  session.bus.subscribe("*", (event) => {
+    tape.observe(event);
+    armSignalBoundaryAbort();
+  });
+
+  const firstRequestEvent = source.find((event) => event.type === "model.request");
+  if (!firstRequestEvent && !replayAbort.signal.aborted) {
+    throw new ReplayDivergenceError(tape.cursor, "source has no model.request");
+  }
+  const firstRequest = firstRequestEvent as KernelEvent<EventPayload<"model.request">> | undefined;
+  const storedSystem = StoredContentSchema.safeParse(firstRequest?.payload.system);
+  const system = storedSystem.success ? (await resolveStoredContent(sourceBlobs, storedSystem.data)) ?? "" : "";
+  const engine = new RecordedEngine({ id: start.payload.engine, model: start.payload.model, tape, blobs: sourceBlobs });
+  const tools = recordedTools(options.tools, tape, sourceBlobs);
+  const recordedTurns = source.filter((event) => event.type === "turn.start").length;
+  const hasSignalBoundaryAbort = source.some((event) => {
+    if (event.type !== "run.end") return false;
+    const payload = event.payload as EventPayload<"run.end">;
+    return payload.status === "aborted" && payload.reason === SIGNAL_ABORT_REASON;
+  });
+  const maxTurns = Math.max(1, recordedTurns + (hasSignalBoundaryAbort ? 1 : 0));
+  const checkpointManager = source.some((event) => event.type === "run.checkpoint")
+    ? new RecordedCheckpointProvider(session.id, tape)
+    : undefined;
+
+  const runner = new AgentRunner({
+    session,
+    engine,
+    tools,
+    workspace: start.payload.workspace,
+    system,
+    instruction,
+    params: (firstRequest?.payload.params ?? {}) as GenParams,
+    maxTurns,
+    costForResponse: () => tape.peek("model.response").cost ?? {},
+    signal: replayAbort.signal,
+    ...(checkpointManager === undefined ? {} : { checkpointManager }),
+  });
+  const run = await runner.run();
+  tape.assertExhausted();
+  return { tracePath: session.writer.path, run };
 }
