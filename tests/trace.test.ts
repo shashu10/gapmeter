@@ -104,6 +104,7 @@ describe("run lifecycle", () => {
       workspace: "/workspace",
     });
     await active.startTurn(1);
+    await active.endTurn(1, "tool_calls", 0);
 
     const resumed = await RunSession.resume(active.writer.path);
     const activeEvents = await readTraceFile(active.writer.path);
@@ -112,5 +113,15 @@ describe("run lifecycle", () => {
 
     await resumed.end("completed");
     await expect(RunSession.resume(active.writer.path)).rejects.toBeInstanceOf(TraceInvariantError);
+
+    const unsafe = await RunSession.create({
+      dataDirectory: await temporaryDirectory(),
+      instruction: "crash mid-turn",
+      engine: "scripted",
+      model: "scripted-1",
+      workspace: "/workspace",
+    });
+    await unsafe.startTurn(1);
+    await expect(RunSession.resume(unsafe.writer.path)).rejects.toThrow("completed turn checkpoint");
   });
 });

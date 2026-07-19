@@ -97,6 +97,7 @@ export const PayloadSchemas = {
   "run.resume": additiveObject({
     fromSeq: z.number().int().nonnegative(),
     gitCommit: z.string().min(1).optional(),
+    workspace: z.string().min(1).optional(),
   }),
   "run.branch": additiveObject({
     parentRunId: z.string().min(1),

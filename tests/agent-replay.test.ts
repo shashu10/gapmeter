@@ -423,4 +423,187 @@ describe("agent loop deterministic replay", () => {
     expect(liveToolCalls).toBe(1);
     expect((await readTraceFile(replay.tracePath)).map(semanticEvent)).toEqual(sourceEvents.map(semanticEvent));
   });
+
+  test("restores a safe checkpoint, rebuilds conversation state, and replays the resume boundary", async () => {
+    const sourceData = await temporaryDirectory("gapmeter-resume-source-");
+    const targetData = await temporaryDirectory("gapmeter-resume-replay-");
+    const workspace = await temporaryDirectory("gapmeter-resume-workspace-");
+    const resumedWorkspace = join(await temporaryDirectory("gapmeter-resume-parent-"), "restored");
+    await git(workspace, ["init", "-b", "main"]);
+    await writeFile(join(workspace, "initial.txt"), "initial\n", "utf8");
+    await git(workspace, ["add", "initial.txt"]);
+    await git(workspace, ["commit", "-m", "initial"]);
+
+    let liveToolCalls = 0;
+    const writeTool = defineTool({
+      name: "write_file",
+      description: "Write one file.",
+      sideEffect: "workspace",
+      inputSchema: z.object({ path: z.string(), content: z.string() }).strict(),
+      execute: async (input, context) => {
+        liveToolCalls += 1;
+        await writeFile(join(context.workspace, input.path), input.content, "utf8");
+        return { output: "written", metadata: { durationMs: 3 } };
+      },
+    });
+    let engineCalls = 0;
+    let resumedMessages: ChatRequest["messages"] | undefined;
+    const engine: Engine = {
+      id: "resume-script",
+      model: "resume-script-1",
+      async chat(request) {
+        engineCalls += 1;
+        if (engineCalls === 1) {
+          return {
+            toolCalls: [{ name: "write_file", argsJson: '{"path":"answer.txt","content":"persisted\\n"}', callId: "write-1" }],
+            usage: { inputTokens: 4, outputTokens: 2 },
+            stopReason: "tool_use",
+            raw: { turn: 1 },
+          };
+        }
+        resumedMessages = structuredClone(request.messages);
+        return {
+          text: "Resumed successfully.",
+          usage: { inputTokens: 7, outputTokens: 3 },
+          stopReason: "end_turn",
+          raw: { turn: 2 },
+        };
+      },
+    };
+    const session = await RunSession.create({
+      dataDirectory: sourceData,
+      instruction: "Write and report.",
+      engine: engine.id,
+      model: engine.model,
+      workspace,
+    });
+    const firstManager = new GitCheckpointManager({ workspace, runId: session.id, dataDirectory: sourceData });
+    let checkpoints = 0;
+    session.bus.subscribe("run.checkpoint", () => {
+      checkpoints += 1;
+      if (checkpoints === 3) throw new Error("simulated process crash");
+    });
+
+    await expect(new AgentRunner({
+      session,
+      engine,
+      tools: [writeTool],
+      workspace,
+      system: "Use the tool, then report.",
+      instruction: "Write and report.",
+      checkpointManager: firstManager,
+      maxTurns: 3,
+    }).run()).rejects.toThrow("simulated process crash");
+    expect(engineCalls).toBe(1);
+    expect(liveToolCalls).toBe(1);
+
+    const resumed = await RunSession.resume(session.writer.path, { restoreToNewWorktree: resumedWorkspace });
+    expect(resumed.workspace).toBe(resumedWorkspace);
+    expect(await readFile(join(resumedWorkspace, "answer.txt"), "utf8")).toBe("persisted\n");
+    const resumedManager = new GitCheckpointManager({
+      workspace: resumedWorkspace,
+      runId: resumed.id,
+      dataDirectory: sourceData,
+    });
+    const resumedRun = await new AgentRunner({
+      session: resumed,
+      engine,
+      tools: [writeTool],
+      workspace: resumed.workspace,
+      system: "Use the tool, then report.",
+      instruction: "Write and report.",
+      checkpointManager: resumedManager,
+      maxTurns: 3,
+    }).run();
+    expect(resumedRun).toMatchObject({ status: "completed", turns: 2, text: "Resumed successfully." });
+    expect(engineCalls).toBe(2);
+    expect(liveToolCalls).toBe(1);
+    expect(resumedMessages).toHaveLength(3);
+    expect(resumedMessages?.[2]?.content).toEqual([
+      { type: "tool_result", callId: "write-1", content: "written" },
+    ]);
+
+    const sourceEvents = await readTraceFile(session.writer.path);
+    expect(sourceEvents.some((event) => event.type === "run.resume")).toBe(true);
+    const replay = await replayDeterministically({
+      sourceTracePath: session.writer.path,
+      targetDataDirectory: targetData,
+      tools: [writeTool],
+    });
+    expect(replay.run).toMatchObject({ status: "completed", turns: 2 });
+    expect(engineCalls).toBe(2);
+    expect(liveToolCalls).toBe(1);
+    expect((await readTraceFile(replay.tracePath)).map(semanticEvent)).toEqual(sourceEvents.map(semanticEvent));
+  });
+
+  test("finishes a terminal turn after a crash between its checkpoint and run.end", async () => {
+    const sourceData = await temporaryDirectory("gapmeter-terminal-resume-source-");
+    const targetData = await temporaryDirectory("gapmeter-terminal-resume-replay-");
+    const workspace = await temporaryDirectory("gapmeter-terminal-resume-workspace-");
+    const resumedWorkspace = join(await temporaryDirectory("gapmeter-terminal-resume-parent-"), "restored");
+    await git(workspace, ["init", "-b", "main"]);
+    await writeFile(join(workspace, "initial.txt"), "initial\n", "utf8");
+    await git(workspace, ["add", "initial.txt"]);
+    await git(workspace, ["commit", "-m", "initial"]);
+
+    let liveCalls = 0;
+    const engine: Engine = {
+      id: "terminal-resume-script",
+      model: "terminal-resume-script-1",
+      async chat() {
+        liveCalls += 1;
+        return {
+          text: "Already complete.",
+          usage: { inputTokens: 2, outputTokens: 2 },
+          stopReason: "end_turn",
+          raw: { complete: true },
+        };
+      },
+    };
+    const session = await RunSession.create({
+      dataDirectory: sourceData,
+      instruction: "Complete once.",
+      engine: engine.id,
+      model: engine.model,
+      workspace,
+    });
+    const manager = new GitCheckpointManager({ workspace, runId: session.id, dataDirectory: sourceData });
+    session.bus.subscribe("run.checkpoint", () => {
+      throw new Error("crash before run.end");
+    });
+    await expect(new AgentRunner({
+      session,
+      engine,
+      tools: [],
+      workspace,
+      system: "Complete.",
+      instruction: "Complete once.",
+      checkpointManager: manager,
+      maxTurns: 2,
+    }).run()).rejects.toThrow("crash before run.end");
+    expect(liveCalls).toBe(1);
+
+    const resumed = await RunSession.resume(session.writer.path, { restoreToNewWorktree: resumedWorkspace });
+    const result = await new AgentRunner({
+      session: resumed,
+      engine,
+      tools: [],
+      workspace: resumed.workspace,
+      system: "Complete.",
+      instruction: "Complete once.",
+      maxTurns: 2,
+    }).run();
+    expect(result).toMatchObject({ status: "completed", turns: 1, text: "Already complete." });
+    expect(liveCalls).toBe(1);
+
+    const sourceEvents = await readTraceFile(session.writer.path);
+    const replay = await replayDeterministically({
+      sourceTracePath: session.writer.path,
+      targetDataDirectory: targetData,
+      tools: [],
+    });
+    expect(replay.run).toMatchObject({ status: "completed", turns: 1, text: "Already complete." });
+    expect(liveCalls).toBe(1);
+    expect((await readTraceFile(replay.tracePath)).map(semanticEvent)).toEqual(sourceEvents.map(semanticEvent));
+  });
 });

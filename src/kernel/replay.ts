@@ -210,11 +210,24 @@ export async function replayDeterministically(options: DeterministicReplayOption
       replayAbort.abort(new AgentAbortError(SIGNAL_ABORT_REASON));
     }
   };
-  armSignalBoundaryAbort();
-  session.bus.subscribe("*", (event) => {
+  const emitRecordedLifecycleControls = async (): Promise<void> => {
+    while (tape.nextType === "run.pause" || tape.nextType === "run.resume") {
+      if (tape.nextType === "run.pause") {
+        const payload = tape.peek("run.pause").payload;
+        await session.bus.emit({ type: "run.pause", payload: { ...payload } });
+      } else {
+        const payload = tape.peek("run.resume").payload;
+        await session.bus.emit({ type: "run.resume", payload: { ...payload } });
+      }
+    }
+  };
+  session.bus.subscribe("*", async (event) => {
     tape.observe(event);
+    await emitRecordedLifecycleControls();
     armSignalBoundaryAbort();
   });
+  await emitRecordedLifecycleControls();
+  armSignalBoundaryAbort();
 
   const firstRequestEvent = source.find((event) => event.type === "model.request");
   if (!firstRequestEvent && !replayAbort.signal.aborted) {

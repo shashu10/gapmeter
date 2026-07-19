@@ -19,9 +19,10 @@ import {
 } from "../tools/types.ts";
 import { createToolIntentKey, ToolIntentLedger } from "../policies/tool.ts";
 import { canonicalJson } from "./canonical.ts";
-import type { Cost, EventPayload, MessageRef, StoredContent } from "./events.ts";
+import type { Cost, EventPayload, KernelEvent, MessageRef, StoredContent } from "./events.ts";
 import type { CheckpointProvider } from "./checkpoint.ts";
 import type { RunSession } from "./run.ts";
+import { readTraceFile } from "./trace.ts";
 
 export interface AgentRunnerOptions {
   session: RunSession;
@@ -59,6 +60,23 @@ interface PriorToolResult {
   output: string;
   durationMs: number;
   storedOutput: StoredContent;
+}
+
+interface LedgerSeed {
+  intentKey: string;
+  result: PriorToolResult;
+}
+
+interface InitialAgentState {
+  messages: Msg[];
+  firstTurn: number;
+  ledger: LedgerSeed[];
+  terminal?: {
+    status: "completed" | "failed" | "aborted";
+    turns: number;
+    reason?: string;
+    text?: string;
+  };
 }
 
 function compactRecord(value: Record<string, unknown>): Record<string, unknown> {
@@ -120,6 +138,118 @@ function assistantMessage(response: ChatResponse): Msg {
   return { role: "assistant", content: parts };
 }
 
+async function storedText(session: RunSession, content: StoredContent | undefined): Promise<string | undefined> {
+  if (content === undefined || typeof content === "string") return content;
+  return session.blobs.getText(content);
+}
+
+function parseStoredMessage(text: string): Msg {
+  const value = JSON.parse(text) as unknown;
+  if (typeof value !== "object" || value === null || !("role" in value) || !("content" in value)) {
+    throw new TypeError("Stored assistant message is malformed");
+  }
+  const role = (value as { role?: unknown }).role;
+  if (role !== "assistant") throw new TypeError("Stored model response must have the assistant role");
+  return value as Msg;
+}
+
+async function reconstructAgentState(
+  session: RunSession,
+  events: readonly KernelEvent[],
+  fallbackInstruction: string,
+): Promise<InitialAgentState> {
+  const start = events[0] as KernelEvent<EventPayload<"run.start">> | undefined;
+  const instruction = start === undefined
+    ? fallbackInstruction
+    : (await storedText(session, start.payload.instruction)) ?? fallbackInstruction;
+  const messages: Msg[] = [{ role: "user", content: instruction }];
+  const ledger: LedgerSeed[] = [];
+  const calls = new Map<string, { intentKey: string; sideEffect: "none" | "workspace" | "external" }>();
+  let toolResults: MsgPart[] = [];
+  let lastTurn = 0;
+  let responseSeen = false;
+  let responseText: string | undefined;
+  let modelError: EventPayload<"model.error"> | undefined;
+  let terminal: InitialAgentState["terminal"];
+
+  for (const event of events) {
+    switch (event.type) {
+      case "turn.start":
+        responseSeen = false;
+        responseText = undefined;
+        modelError = undefined;
+        terminal = undefined;
+        break;
+      case "model.response": {
+        const payload = event.payload as EventPayload<"model.response">;
+        responseSeen = true;
+        responseText = await storedText(session, payload.text);
+        const encoded = await storedText(session, payload.assistantMessage);
+        if (encoded !== undefined) {
+          messages.push(parseStoredMessage(encoded));
+        } else {
+          messages.push(assistantMessage({
+            text: await storedText(session, payload.text),
+            toolCalls: payload.toolCalls,
+            stopReason: payload.stopReason,
+            usage: { inputTokens: 0, outputTokens: 0 },
+            raw: null,
+          }));
+        }
+        break;
+      }
+      case "tool.call": {
+        const payload = event.payload as EventPayload<"tool.call">;
+        calls.set(payload.callId, { intentKey: payload.intentKey, sideEffect: event.sideEffect });
+        break;
+      }
+      case "tool.result": {
+        const payload = event.payload as EventPayload<"tool.result">;
+        const output = (await storedText(session, payload.output)) ?? "";
+        toolResults.push({ type: "tool_result", callId: payload.callId, content: output });
+        const call = calls.get(payload.callId);
+        if (call !== undefined && call.sideEffect !== "none") {
+          ledger.push({
+            intentKey: call.intentKey,
+            result: { output, durationMs: payload.durationMs, storedOutput: payload.output },
+          });
+        }
+        break;
+      }
+      case "tool.error": {
+        const payload = event.payload as EventPayload<"tool.error">;
+        toolResults.push({ type: "tool_result", callId: payload.callId, content: payload.message, isError: true });
+        break;
+      }
+      case "model.error":
+        modelError = event.payload as EventPayload<"model.error">;
+        break;
+      case "turn.end": {
+        const payload = event.payload as EventPayload<"turn.end">;
+        lastTurn = Math.max(lastTurn, payload.turn);
+        if (toolResults.length > 0) messages.push({ role: "user", content: toolResults });
+        toolResults = [];
+        if (modelError !== undefined) {
+          terminal = {
+            status: modelError.aborted === true ? "aborted" : "failed",
+            turns: payload.turn,
+            reason: modelError.message,
+          };
+        } else if (responseSeen && payload.toolCalls === 0) {
+          terminal = {
+            status: "completed",
+            turns: payload.turn,
+            ...(responseText === undefined ? {} : { text: responseText }),
+          };
+        }
+        break;
+      }
+    }
+  }
+
+  return { messages, firstTurn: lastTurn + 1, ledger, ...(terminal === undefined ? {} : { terminal }) };
+}
+
 function durationFromMetadata(metadata: Readonly<Record<string, unknown>> | undefined, measured: number): number {
   const recorded = metadata?.durationMs;
   return typeof recorded === "number" && Number.isFinite(recorded) && recorded >= 0 ? recorded : measured;
@@ -153,9 +283,24 @@ export class AgentRunner {
     const { session, engine } = this.#options;
     const maxTurns = this.#options.maxTurns ?? 40;
     const params = this.#options.params ?? {};
-    const messages: Msg[] = [{ role: "user", content: this.#options.instruction }];
+    const trace = await readTraceFile(session.writer.path);
+    const resumed = trace.at(-1)?.type === "run.resume";
+    const initial = resumed
+      ? await reconstructAgentState(session, trace, this.#options.instruction)
+      : { messages: [{ role: "user", content: this.#options.instruction }] satisfies Msg[], firstTurn: 1, ledger: [] };
+    const messages = initial.messages;
+    for (const seed of initial.ledger) this.#ledger.record(session.id, seed.intentKey, seed.result);
+    if (initial.terminal !== undefined) {
+      await session.end(initial.terminal.status, initial.terminal.reason);
+      return {
+        runId: session.id,
+        status: initial.terminal.status,
+        turns: initial.terminal.turns,
+        ...(initial.terminal.text === undefined ? {} : { text: initial.terminal.text }),
+      };
+    }
 
-    for (let turn = 1; turn <= maxTurns; turn += 1) {
+    for (let turn = initial.firstTurn; turn <= maxTurns; turn += 1) {
       if (this.#options.signal?.aborted) {
         await session.end("aborted", SIGNAL_ABORT_REASON);
         return { runId: session.id, status: "aborted", turns: turn - 1 };

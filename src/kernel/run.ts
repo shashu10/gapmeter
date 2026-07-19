@@ -1,8 +1,8 @@
 import { dirname, join } from "node:path";
 import { BlobStore } from "./blob.ts";
 import { EventBus } from "./bus.ts";
-import type { Checkpoint, CheckpointProvider } from "./checkpoint.ts";
-import type { EventPayload, KernelEvent } from "./events.ts";
+import { GitCheckpointManager, type Checkpoint, type CheckpointProvider } from "./checkpoint.ts";
+import type { EventPayload, EventType, KernelEvent } from "./events.ts";
 import { createId } from "./id.ts";
 import { readTraceFile, TraceInvariantError, TraceWriter } from "./trace.ts";
 
@@ -11,6 +11,44 @@ export interface RunState {
   turns: number;
   lastSeq: number;
   runUsd: number;
+}
+
+export interface ResumeRunOptions {
+  /** Required when the trace has a Git checkpoint; the original worktree is never overwritten. */
+  restoreToNewWorktree?: string;
+}
+
+function payloadOf<T extends EventType>(event: KernelEvent): EventPayload<T> {
+  return event.payload as EventPayload<T>;
+}
+
+function isSafeResumeBoundary(events: readonly KernelEvent[]): boolean {
+  let index = events.length - 1;
+  while (index > 0 && ["run.pause", "run.resume"].includes(events[index]?.type ?? "")) index -= 1;
+  const boundary = events[index];
+  if (!boundary) return false;
+  if (boundary.type === "run.start" || boundary.type === "turn.end") return true;
+  if (boundary.type !== "run.checkpoint") return false;
+  const checkpoint = payloadOf<"run.checkpoint">(boundary);
+  return events[checkpoint.eventSeq]?.type === "turn.end";
+}
+
+function latestCheckpoint(events: readonly KernelEvent[]): Checkpoint | undefined {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (event?.type === "run.checkpoint") return { ...payloadOf<"run.checkpoint">(event) };
+  }
+  return undefined;
+}
+
+function latestKnownWorkspace(events: readonly KernelEvent[], fallback: string): string {
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index];
+    if (event?.type !== "run.resume") continue;
+    const workspace = payloadOf<"run.resume">(event).workspace;
+    if (workspace !== undefined) return workspace;
+  }
+  return fallback;
 }
 
 export function foldRun(events: readonly KernelEvent[]): RunState {
@@ -32,12 +70,14 @@ export function foldRun(events: readonly KernelEvent[]): RunState {
 
 export class RunSession {
   readonly id: string;
+  readonly workspace: string;
   readonly writer: TraceWriter;
   readonly bus: EventBus;
   readonly blobs: BlobStore;
 
-  private constructor(writer: TraceWriter, blobs: BlobStore) {
+  private constructor(writer: TraceWriter, blobs: BlobStore, workspace: string) {
     this.id = writer.runId;
+    this.workspace = workspace;
     this.writer = writer;
     this.bus = new EventBus(writer);
     this.blobs = blobs;
@@ -61,7 +101,7 @@ export class RunSession {
       parentRunId: options.parentRunId,
     });
     const blobs = new BlobStore(join(options.dataDirectory, "blobs"));
-    const session = new RunSession(writer, blobs);
+    const session = new RunSession(writer, blobs, options.workspace);
     await session.bus.emit({
       type: "run.start",
       payload: {
@@ -76,17 +116,47 @@ export class RunSession {
     return session;
   }
 
-  static async resume(tracePath: string): Promise<RunSession> {
+  static async resume(tracePath: string, options: ResumeRunOptions = {}): Promise<RunSession> {
     const events = await readTraceFile(tracePath, { repairTornTail: true });
     if (events.length === 0) throw new TraceInvariantError("Cannot resume an empty trace");
     const state = foldRun(events);
     if (["completed", "failed", "aborted"].includes(state.status)) {
       throw new TraceInvariantError(`Cannot resume a terminal ${state.status} run`);
     }
-    const writer = await TraceWriter.reopen({ path: tracePath });
+    if (!isSafeResumeBoundary(events)) {
+      throw new TraceInvariantError("Cannot safely resume outside a completed turn checkpoint");
+    }
+
     const dataDirectory = dirname(dirname(tracePath));
-    const session = new RunSession(writer, new BlobStore(join(dataDirectory, "blobs")));
-    await session.bus.emit({ type: "run.resume", payload: { fromSeq: state.lastSeq } });
+    const start = events[0] as KernelEvent<EventPayload<"run.start">>;
+    const checkpoint = latestCheckpoint(events);
+    const hasWorkspaceMutation = events.some(
+      (event) => event.type === "tool.call" && event.sideEffect !== "none",
+    );
+    if (hasWorkspaceMutation && checkpoint === undefined) {
+      throw new TraceInvariantError("Cannot resume side effects without an immutable checkpoint");
+    }
+    let workspace = latestKnownWorkspace(events, start.payload.workspace);
+    if (checkpoint !== undefined) {
+      const target = options.restoreToNewWorktree;
+      if (target === undefined) {
+        throw new TraceInvariantError("A checkpointed run must resume in a new worktree");
+      }
+      const manager = new GitCheckpointManager({ workspace, runId: start.runId, dataDirectory });
+      await manager.restoreToNewWorktree(checkpoint, target);
+      workspace = target;
+    }
+
+    const writer = await TraceWriter.reopen({ path: tracePath });
+    const session = new RunSession(writer, new BlobStore(join(dataDirectory, "blobs")), workspace);
+    await session.bus.emit({
+      type: "run.resume",
+      payload: {
+        fromSeq: state.lastSeq,
+        ...(checkpoint === undefined ? {} : { gitCommit: checkpoint.gitCommit }),
+        workspace,
+      },
+    });
     return session;
   }
 
