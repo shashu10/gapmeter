@@ -1,0 +1,22 @@
+id = "glm-5.2"
+label = "GLM 5.2"
+adapter = "openai"
+model = "glm-5.2"
+base_url = "https://api.z.ai/api/paas/v4"
+endpoint = "/chat/completions"
+api_key_env = "ZAI_API_KEY"
+auth = "bearer"
+effective_context_tokens = 300000
+chars_per_token = 3.6
+default_max_tokens = 32768
+
+[dialect]
+strict_tool_schemas = true
+supports_temperature = true
+
+[pricing]
+input_per_mtok = 1.4
+output_per_mtok = 4.4
+cache_read_per_mtok = 0.26
+source_url = "https://docs.z.ai/guides/overview/pricing"
+retrieved_at = "2026-07-19"

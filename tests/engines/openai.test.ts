@@ -1,0 +1,288 @@
+import { describe, expect, test } from "bun:test";
+
+import {
+  EngineResponseError,
+  OpenAIChatCompletionsEngine,
+  type FetchLike,
+} from "../../src/engines/index.ts";
+
+describe("OpenAI Chat Completions adapter", () => {
+  test("serializes tools without streaming and preserves provider arg strings", async () => {
+    let capturedUrl = "";
+    let capturedInit: RequestInit | undefined;
+    const rawResponse = {
+      id: "chatcmpl_1",
+      choices: [{
+        index: 0,
+        finish_reason: "tool_calls",
+        message: {
+          role: "assistant",
+          content: "I will inspect it.",
+          tool_calls: [{
+            id: "call-2",
+            type: "function",
+            function: { name: "read_file", arguments: "{not-valid-yet" },
+          }],
+        },
+      }],
+      usage: {
+        prompt_tokens: 31,
+        completion_tokens: 12,
+        prompt_tokens_details: { cached_tokens: 8 },
+        completion_tokens_details: { reasoning_tokens: 5 },
+      },
+    };
+    const fetch: FetchLike = async (url, init) => {
+      capturedUrl = String(url);
+      capturedInit = init;
+      return Response.json(rawResponse);
+    };
+    const engine = new OpenAIChatCompletionsEngine({
+      id: "openai-test",
+      model: "compat-model",
+      baseUrl: "https://openai.test/v1/",
+      endpoint: "/chat/completions",
+      apiKey: "openai-secret",
+      strictToolSchemas: true,
+      maxTokensParam: "max_completion_tokens",
+      fetch,
+    });
+
+    const response = await engine.chat({
+      system: "Be precise.",
+      messages: [
+        { role: "user", content: "Read it" },
+        {
+          role: "assistant",
+          content: [{
+            type: "tool_call",
+            callId: "prior",
+            name: "read_file",
+            argsJson: "{\"path\":\"old.txt\"}",
+          }],
+        },
+        {
+          role: "user",
+          content: [{
+            type: "tool_result",
+            callId: "prior",
+            content: "old contents",
+          }],
+        },
+      ],
+      tools: [{
+        name: "read_file",
+        description: "Read one file",
+        inputSchema: {
+          type: "object",
+          properties: { path: { type: "string" } },
+          required: ["path"],
+          additionalProperties: false,
+        },
+      }],
+      params: {
+        maxTokens: 900,
+        temperature: 0.3,
+        parallelToolCalls: false,
+        toolChoice: "required",
+      },
+    });
+
+    expect(capturedUrl).toBe("https://openai.test/v1/chat/completions");
+    const headers = new Headers(capturedInit?.headers);
+    expect(headers.get("authorization")).toBe("Bearer openai-secret");
+    const body = JSON.parse(String(capturedInit?.body)) as Record<string, unknown>;
+    expect(body.stream).toBe(false);
+    expect(body.max_completion_tokens).toBe(900);
+    expect(body.parallel_tool_calls).toBe(false);
+    expect(body.tool_choice).toBe("required");
+    expect(body.messages).toEqual([
+      { role: "system", content: "Be precise." },
+      { role: "user", content: "Read it" },
+      {
+        role: "assistant",
+        content: null,
+        tool_calls: [{
+          id: "prior",
+          type: "function",
+          function: { name: "read_file", arguments: "{\"path\":\"old.txt\"}" },
+        }],
+      },
+      { role: "tool", tool_call_id: "prior", content: "old contents" },
+    ]);
+    expect(body.tools).toEqual([{
+      type: "function",
+      function: {
+        name: "read_file",
+        description: "Read one file",
+        parameters: {
+          type: "object",
+          properties: { path: { type: "string" } },
+          required: ["path"],
+          additionalProperties: false,
+        },
+        strict: true,
+      },
+    }]);
+
+    expect(response.toolCalls?.[0]?.argsJson).toBe("{not-valid-yet");
+    expect(response.usage).toEqual({
+      inputTokens: 23,
+      outputTokens: 12,
+      cacheReadTokens: 8,
+      reasoningTokens: 5,
+    });
+    expect(response.stopReason).toBe("tool_calls");
+    expect(response.raw).toEqual(rawResponse);
+  });
+
+  test("validates the Chat Completions response envelope", async () => {
+    const engine = new OpenAIChatCompletionsEngine({
+      id: "bad-openai",
+      model: "bad-model",
+      baseUrl: "https://openai.test/v1",
+      apiKey: "secret",
+      fetch: async () => Response.json({ choices: [] }),
+    });
+
+    await expect(engine.chat({
+      system: "",
+      messages: [{ role: "user", content: "hi" }],
+      tools: [],
+      params: {},
+    })).rejects.toBeInstanceOf(EngineResponseError);
+  });
+
+  test("honors profiles that disable temperature", async () => {
+    let capturedBody: Record<string, unknown> = {};
+    const engine = new OpenAIChatCompletionsEngine({
+      id: "reasoning-openai",
+      model: "reasoning-model",
+      baseUrl: "https://openai.test/v1",
+      apiKey: "secret",
+      supportsTemperature: false,
+      fetch: async (_url, init) => {
+        capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return Response.json({
+          choices: [{
+            finish_reason: "length",
+            message: { role: "assistant", content: "partial" },
+          }],
+          usage: { prompt_tokens: 1, completion_tokens: 2 },
+        });
+      },
+    });
+
+    const response = await engine.chat({
+      system: "",
+      messages: [{ role: "user", content: "hi" }],
+      tools: [],
+      params: { temperature: 0.7 },
+    });
+
+    expect("temperature" in capturedBody).toBe(false);
+    expect(response.stopReason).toBe("max_tokens");
+  });
+
+  test("round-trips Kimi reasoning_content through the assistant continuation", async () => {
+    const requestBodies: Record<string, unknown>[] = [];
+    let call = 0;
+    const engine = new OpenAIChatCompletionsEngine({
+      id: "kimi-k3-test",
+      model: "kimi-k3",
+      baseUrl: "https://api.moonshot.test/v1",
+      apiKey: "secret",
+      fetch: async (_url, init) => {
+        requestBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        call += 1;
+        if (call === 1) {
+          return Response.json({
+            choices: [{
+              finish_reason: "tool_calls",
+              message: {
+                role: "assistant",
+                content: null,
+                reasoning_content: "I need to inspect the file first.",
+                tool_calls: [{
+                  id: "call-k3",
+                  type: "function",
+                  function: {
+                    name: "read_file",
+                    arguments: "{\"path\":\"README.md\"}",
+                  },
+                }],
+              },
+            }],
+            usage: { prompt_tokens: 10, completion_tokens: 5 },
+          });
+        }
+        return Response.json({
+          choices: [{
+            finish_reason: "stop",
+            message: { role: "assistant", content: "Done" },
+          }],
+          usage: { prompt_tokens: 15, completion_tokens: 1 },
+        });
+      },
+    });
+    const tools = [{
+      name: "read_file",
+      inputSchema: {
+        type: "object" as const,
+        properties: { path: { type: "string" as const } },
+      },
+    }];
+
+    const first = await engine.chat({
+      system: "Use tools.",
+      messages: [{ role: "user", content: "Inspect the readme" }],
+      tools,
+      params: { reasoningEffort: "max" },
+    });
+    expect(first.assistantMessage).toEqual({
+      role: "assistant",
+      content: [{
+        type: "tool_call",
+        callId: "call-k3",
+        name: "read_file",
+        argsJson: "{\"path\":\"README.md\"}",
+      }],
+      providerData: {
+        openai: { reasoning_content: "I need to inspect the file first." },
+      },
+    });
+
+    await engine.chat({
+      system: "Use tools.",
+      messages: [
+        { role: "user", content: "Inspect the readme" },
+        first.assistantMessage!,
+        {
+          role: "user",
+          content: [{
+            type: "tool_result",
+            callId: "call-k3",
+            content: "contents",
+          }],
+        },
+      ],
+      tools,
+      params: { reasoningEffort: "max" },
+    });
+
+    const secondMessages = requestBodies[1]?.messages as Array<Record<string, unknown>>;
+    expect(secondMessages[2]).toEqual({
+      role: "assistant",
+      content: null,
+      reasoning_content: "I need to inspect the file first.",
+      tool_calls: [{
+        id: "call-k3",
+        type: "function",
+        function: {
+          name: "read_file",
+          arguments: "{\"path\":\"README.md\"}",
+        },
+      }],
+    });
+  });
+});

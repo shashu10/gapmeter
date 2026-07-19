@@ -1,0 +1,25 @@
+id = "kimi-k3"
+label = "Kimi K3"
+adapter = "openai"
+model = "kimi-k3"
+base_url = "https://api.moonshot.ai/v1"
+endpoint = "/chat/completions"
+api_key_env = "MOONSHOT_API_KEY"
+auth = "bearer"
+effective_context_tokens = 300000
+chars_per_token = 3.6
+default_max_tokens = 65536
+
+[defaults]
+reasoning_effort = "max"
+
+[dialect]
+strict_tool_schemas = true
+supports_temperature = false
+
+[pricing]
+input_per_mtok = 3.0
+output_per_mtok = 15.0
+cache_read_per_mtok = 0.30
+source_url = "https://platform.kimi.ai/docs/pricing/chat-k3"
+retrieved_at = "2026-07-19"

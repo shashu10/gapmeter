@@ -1,0 +1,19 @@
+id = "deepseek"
+label = "DeepSeek V4 Pro"
+adapter = "anthropic"
+model = "deepseek-v4-pro"
+base_url = "https://api.deepseek.com/anthropic"
+endpoint = "/v1/messages"
+api_key_env = "DEEPSEEK_API_KEY"
+auth = "x-api-key"
+api_version = "2023-06-01"
+effective_context_tokens = 300000
+chars_per_token = 3.6
+default_max_tokens = 32768
+
+[pricing]
+input_per_mtok = 0.435
+output_per_mtok = 0.87
+cache_read_per_mtok = 0.003625
+source_url = "https://api-docs.deepseek.com/quick_start/pricing"
+retrieved_at = "2026-07-19"

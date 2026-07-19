@@ -1,0 +1,22 @@
+id = "kimi-k2.7"
+label = "Kimi K2.7"
+adapter = "openai"
+model = "kimi-k2.7-code"
+base_url = "https://api.moonshot.ai/v1"
+endpoint = "/chat/completions"
+api_key_env = "MOONSHOT_API_KEY"
+auth = "bearer"
+effective_context_tokens = 120000
+chars_per_token = 3.6
+default_max_tokens = 32768
+
+[dialect]
+strict_tool_schemas = true
+supports_temperature = true
+
+[pricing]
+input_per_mtok = 0.95
+output_per_mtok = 4.0
+cache_read_per_mtok = 0.19
+source_url = "https://platform.kimi.ai/docs/pricing/chat-k27-code"
+retrieved_at = "2026-07-19"
