@@ -1,0 +1,28 @@
+{
+  "name": "gapmeter",
+  "version": "0.1.0",
+  "description": "A trace-first kernel for measuring harness-policy deltas across models.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "bun": ">=1.3.0"
+  },
+  "bin": {
+    "gapmeter": "./src/cli.ts",
+    "kernel": "./src/cli.ts"
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit",
+    "check": "bun run typecheck && bun test"
+  },
+  "dependencies": {
+    "commander": "^14.0.2",
+    "yaml": "^2.8.1",
+    "zod": "^4.1.12"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.3.3",
+    "typescript": "^5.9.3"
+  }
+}
