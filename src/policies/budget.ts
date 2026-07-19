@@ -22,7 +22,7 @@ export interface BudgetPolicyConfig {
   readonly warnAtPct: number;
 }
 
-/** Shape accepted directly from agentkernel.toml. */
+/** Shape accepted directly from a Gapmeter TOML policy block. */
 export interface BudgetPolicyTomlConfig {
   readonly max_usd_per_run: number;
   readonly max_usd_per_turn: number;

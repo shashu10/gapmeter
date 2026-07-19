@@ -10,8 +10,25 @@ swappable tool/context/budget policies.
 
 ## Status
 
-Early v0.1 construction. The event and replay contracts are being stabilized
-before benchmark results are published.
+The first v0.1 vertical slice is working:
+
+- schema-versioned, append-only JSONL traces with content-addressed blobs;
+- crash-tail repair, trace-derived completed-turn resume into a new worktree,
+  and isolated Git checkpoints;
+- semantic replay that runs the orchestration code with recorded model/tool
+  outcomes and fails at the first divergence;
+- raw-fetch Anthropic Messages and OpenAI Chat Completions adapters;
+- TOML-only model profiles with dated pricing provenance;
+- five workspace-jailed tools (`bash`, `read_file`, `write_file`, `edit_file`,
+  `grep`);
+- measurable tool-recovery, context, and budget policies plus no-op baselines;
+- one canonical YAML agent spec compiled into model prompts and instruction
+  files.
+
+The Harbor runner, headless session server, matrix reports, and published
+benchmark rows remain under construction. No benchmark claims are published
+yet. See the evidence-gated [roadmap](docs/roadmap.md) for the build order and
+acceptance criteria.
 
 ## Development
 
@@ -23,6 +40,34 @@ bun run check
 ```
 
 If Bun is not installed globally, the same checks can be run with `npx bun`.
+
+Useful commands:
+
+```sh
+npx bun src/cli.ts doctor
+npx bun src/cli.ts trace path/to/run.jsonl
+npx bun src/cli.ts compile-spec spec.yaml --out generated-instructions
+```
+
+The checked-in adapter tests use mock HTTP responses and never require provider
+keys. Live credentials are read only from the environment variable named by a
+model profile.
+
+The v0.1 workspace jail is containment-lite, not an operating-system sandbox.
+Do not run untrusted shell tasks directly on a host; benchmark execution belongs
+inside Harbor containers. See [docs/security.md](docs/security.md).
+
+## Repository shape
+
+```text
+src/kernel/       trace, blobs, replay, checkpoints, run loop
+src/engines/      compatible provider adapters and TOML registry
+src/tools/        the five jailed tools
+src/policies/     policy implementations and no-op matrix baselines
+src/speccompiler/ canonical-spec renditions
+profiles/         one-file model additions
+tests/            replay, conformance, security, and policy suites
+```
 
 ## License
 
