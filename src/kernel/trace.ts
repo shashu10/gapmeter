@@ -44,6 +44,7 @@ export function semanticEvent(event: KernelEvent): Pick<KernelEvent, "seq" | "ty
 export function validateTrace(events: readonly KernelEvent[]): void {
   if (events.length === 0) return;
   const runId = events[0]?.runId;
+  const parentRunId = events[0]?.parentRunId;
   let ended = false;
 
   for (let index = 0; index < events.length; index += 1) {
@@ -51,6 +52,7 @@ export function validateTrace(events: readonly KernelEvent[]): void {
     if (!event) throw new TraceInvariantError(`Missing event at index ${index}`);
     if (event.seq !== index) throw new TraceInvariantError(`Expected seq ${index}, received ${event.seq}`);
     if (event.runId !== runId) throw new TraceInvariantError("A trace cannot contain mixed run IDs");
+    if (event.parentRunId !== parentRunId) throw new TraceInvariantError("A trace cannot contain mixed parent run IDs");
     if (index === 0 && event.type !== "run.start") throw new TraceInvariantError("The first event must be run.start");
     if (index > 0 && event.type === "run.start") throw new TraceInvariantError("A trace can contain only one run.start");
     if (ended) throw new TraceInvariantError("No events may follow run.end");
@@ -98,6 +100,7 @@ export class TraceWriter {
   readonly #clock: () => Date;
   #nextSeq: number;
   #ended: boolean;
+  #appendFailure?: Error;
   #tail: Promise<void> = Promise.resolve();
 
   private constructor(options: {
@@ -154,6 +157,9 @@ export class TraceWriter {
 
   append<T extends EventType>(input: AppendEvent<T>): Promise<KernelEvent<EventPayload<T>>> {
     const operation = this.#tail.then(async () => {
+      if (this.#appendFailure !== undefined) {
+        throw new TraceInvariantError(`Trace writer requires reopen after append failure: ${this.#appendFailure.message}`);
+      }
       if (this.#ended) throw new TraceInvariantError("Cannot append after run.end");
       if (this.#nextSeq === 0 && input.type !== "run.start") throw new TraceInvariantError("The first event must be run.start");
       if (this.#nextSeq > 0 && input.type === "run.start") throw new TraceInvariantError("run.start already exists");
@@ -172,7 +178,12 @@ export class TraceWriter {
       if (this.parentRunId !== undefined) event.parentRunId = this.parentRunId;
       if (input.cost !== undefined) event.cost = input.cost;
 
-      await appendFile(this.path, `${JSON.stringify(event)}\n`, "utf8");
+      try {
+        await appendFile(this.path, `${JSON.stringify(event)}\n`, "utf8");
+      } catch (error) {
+        this.#appendFailure = error instanceof Error ? error : new Error(String(error));
+        throw error;
+      }
       this.#nextSeq += 1;
       if (input.type === "run.end") this.#ended = true;
       return event;
@@ -184,6 +195,9 @@ export class TraceWriter {
 
   async sync(): Promise<void> {
     await this.#tail;
+    if (this.#appendFailure !== undefined) {
+      throw new TraceInvariantError(`Trace writer requires reopen after append failure: ${this.#appendFailure.message}`);
+    }
     const handle = await open(this.path, "r");
     try {
       await handle.sync();

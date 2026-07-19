@@ -43,18 +43,20 @@ export class BlobStore {
 
     await mkdir(join(this.root, ref.hash.slice(0, 2)), { recursive: true });
     const temporary = `${destination}.${createId()}.tmp`;
-    const handle = await open(temporary, "wx");
     try {
-      await handle.writeFile(bytes);
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
+      const handle = await open(temporary, "wx");
+      try {
+        await handle.writeFile(bytes);
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
 
-    try {
-      await link(temporary, destination);
-    } catch (error) {
-      if (!(error instanceof Error) || !("code" in error) || error.code !== "EEXIST") throw error;
+      try {
+        await link(temporary, destination);
+      } catch (error) {
+        if (!(error instanceof Error) || !("code" in error) || error.code !== "EEXIST") throw error;
+      }
     } finally {
       await unlink(temporary).catch(() => undefined);
     }
