@@ -42,11 +42,13 @@ Run commands from:
 Keep these inputs fixed:
 
 - Harbor `0.20.0`.
-- Config `evals/terminal-bench-2/harbor-haiku-smoke.json`.
+- Model-free benchmark config
+  `evals/terminal-bench-2/harbor-regex-log.json`.
 - Dataset
   `terminal-bench/terminal-bench-2@sha256:c6fc2e2382c1dbae99b2d5ecd2f4f4a60c3c01e0d84642d69b4afd92e99d078b`.
 - Model `anthropic/claude-haiku-4-5-20251001`, selected by engine profile
   `claude-haiku`.
+- Run preset `smoke`.
 - One attempt, one concurrent trial, no retries: `-k 1 -n 1
   --max-retries 0`.
 - Sixteen turns, 4,096 maximum output tokens per response, `$0.15` estimated
@@ -136,8 +138,8 @@ not spend money to diagnose a failure that local verification already exposes.
 
 ## 3. Select exactly one task
 
-For the current `regex-log` rung, the committed config already pins the dataset
-and task. Set only a fresh job directory before every attempt:
+For the current `regex-log` rung, the committed model-free benchmark already
+pins the dataset and task. Set only a fresh job directory before every attempt:
 
 ```sh
 GAPMETER_STAMP="$(date +%Y%m%d-%H%M%S)"
@@ -146,6 +148,33 @@ GAPMETER_JOB_DIR="./jobs/terminal-bench-2/regex-log-gapmeter-haiku-v2-${GAPMETER
 
 The historical `regex-log-gapmeter-haiku-runtime-fix` directory is retained
 evidence. Its command shape was correct, but never reuse that jobs directory.
+
+Before billing the current rung, resolve the composed command without loading
+`.env`. The filtered JSON must show the pinned task, Haiku engine, and smoke
+envelope:
+
+```sh
+env -u ANTHROPIC_API_KEY npx --yes bun run eval:harbor -- \
+  --engine claude-haiku \
+  --preset smoke \
+  --jobs-dir "$GAPMETER_JOB_DIR" \
+  --print-config |
+  jq -e '
+    del(.agents[].env)
+    | select(.n_concurrent_trials == 1)
+    | select(.datasets | length == 1)
+    | select(.datasets[0].name == "terminal-bench/terminal-bench-2")
+    | select(.datasets[0].ref == "sha256:c6fc2e2382c1dbae99b2d5ecd2f4f4a60c3c01e0d84642d69b4afd92e99d078b")
+    | select(.datasets[0].task_names == ["terminal-bench/regex-log"])
+    | select(.agents | length == 1)
+    | select(.agents[0].model_name == "anthropic/claude-haiku-4-5-20251001")
+    | select(.agents[0].kwargs.engine_id == "claude-haiku")
+    | select(.agents[0].kwargs.max_turns == 16)
+    | select(.agents[0].kwargs.max_tokens == 4096)
+    | select(.agents[0].kwargs.max_usd == 0.15)
+    | select(.agents[0].kwargs.allow_network == false)
+  '
+```
 
 ### Later rungs only
 
@@ -170,15 +199,10 @@ Before billing a later rung, resolve the command without loading `.env`. The
 filtered JSON must show exactly one task and the pinned Haiku model:
 
 ```sh
-env -u ANTHROPIC_API_KEY PYTHONPATH="$(pwd -P)" harbor run \
-  -c evals/terminal-bench-2/harbor-haiku-smoke.json \
-  --dataset "$GAPMETER_DATASET" \
-  --include-task-name "$GAPMETER_TASK" \
-  --n-tasks 1 \
-  --job-name "gapmeter-tb2-${GAPMETER_TASK_SLUG}-haiku-${GAPMETER_STAMP}" \
-  -k 1 \
-  -n 1 \
-  --max-retries 0 \
+env -u ANTHROPIC_API_KEY npx --yes bun run eval:harbor -- \
+  --engine claude-haiku \
+  --preset smoke \
+  --task "$GAPMETER_TASK" \
   --jobs-dir "$GAPMETER_JOB_DIR" \
   --print-config |
   jq -e \
@@ -200,8 +224,8 @@ env -u ANTHROPIC_API_KEY PYTHONPATH="$(pwd -P)" harbor run \
   '
 ```
 
-`--include-task-name` cannot override a config by itself in Harbor 0.20.0. The
-repeated `--dataset` argument above is required. Never add `.env` to the
+The runner's `--task` option changes only the one selected task while retaining
+the model-free benchmark's pinned dataset and digest. Never add `.env` to a
 `--print-config` command.
 
 ## 4. Confirm oracle evidence for a new task
@@ -247,16 +271,13 @@ use the Anthropic key.
 
 ## 5. Run one billed Haiku trial
 
-For the current pinned `regex-log` rung, run the known-working config-only form
-after preflight succeeds:
+For the current pinned `regex-log` rung, compose the fixed Haiku smoke run after
+preflight succeeds:
 
 ```sh
-PYTHONPATH="$(pwd -P)" harbor run \
-  -c evals/terminal-bench-2/harbor-haiku-smoke.json \
-  --env-file .env \
-  -k 1 \
-  -n 1 \
-  --max-retries 0 \
+npx --yes bun run eval:harbor -- \
+  --engine claude-haiku \
+  --preset smoke \
   --jobs-dir "$GAPMETER_JOB_DIR"
 ```
 
@@ -264,21 +285,17 @@ For a later ladder rung, use the explicit task override after the Section 3
 `--print-config` gate succeeds:
 
 ```sh
-PYTHONPATH="$(pwd -P)" harbor run \
-  -c evals/terminal-bench-2/harbor-haiku-smoke.json \
-  --dataset "$GAPMETER_DATASET" \
-  --include-task-name "$GAPMETER_TASK" \
-  --n-tasks 1 \
-  --job-name "gapmeter-tb2-${GAPMETER_TASK_SLUG}-haiku-${GAPMETER_STAMP}" \
-  --env-file .env \
-  -k 1 \
-  -n 1 \
-  --max-retries 0 \
+npx --yes bun run eval:harbor -- \
+  --engine claude-haiku \
+  --preset smoke \
+  --task "$GAPMETER_TASK" \
   --jobs-dir "$GAPMETER_JOB_DIR"
 ```
 
-This is the only billed step. Do not launch another billed trial until this one
-has been analyzed and either promoted or connected to a tested, generic change.
+The runner loads the ignored `.env` file by default and materializes the exact
+resolved Harbor config inside the fresh jobs directory. This is the only billed
+step. Do not launch another billed trial until this one has been analyzed and
+either promoted or connected to a tested, generic change.
 
 ## 6. Fast-analyze first
 
@@ -515,8 +532,8 @@ last_completed_step: "A bounded empty-final-response retry was implemented, repl
 session:
   session_id: "e47b09ca-51f6-4387-bfeb-405d176fe9b3"
   started_utc: "2026-07-20T18:21:50Z"
-  billed_trial_ceiling: 1
-  estimated_ceiling_usd: 1000.00
+  billed_trial_ceiling: 3
+  estimated_ceiling_usd: 0.45
   billed_trials_used: 1
   recorded_cost_usd: 0.888126
 
@@ -524,7 +541,9 @@ rung:
   number: 1
   task: "terminal-bench/regex-log"
   dataset_ref: "terminal-bench/terminal-bench-2@sha256:c6fc2e2382c1dbae99b2d5ecd2f4f4a60c3c01e0d84642d69b4afd92e99d078b"
-  config: "evals/terminal-bench-2/harbor-sonnet-success.json"
+  benchmark: "evals/terminal-bench-2/harbor-regex-log.json"
+  engine: "claude-haiku"
+  preset: "smoke"
   oracle_job: "jobs/terminal-bench-2/regex-log-oracle"
   oracle_task_digest: "sha256:72f5f52d6b523a00380cb088fcf0ba83a2e2f7b478fdad6515598ab43584e337"
   previous_same_task_job: "jobs/terminal-bench-2/regex-log-gapmeter-haiku-v3-20260720-114728"
@@ -565,7 +584,7 @@ candidate:
     - "02b3346"
   validation: "133 core tests and 21 Harbor tests pass. Empty-then-text completes, two empties abort once bounded, the retry survives safe resume, final max_tokens cannot reopen tools, and the original 98-event Sonnet trace still replays exactly with zero live calls. Linux x64 sha256 fd1c5d02392360aa369270ff4be3b72258f1abe8e98c22a8ff474cabfc05d453."
 
-next_action: "Request a fresh one-trial approval, rebuild from the then-clean checkpoint if needed, and rerun the same pinned Sonnet config to test reward=1 plus agent_status=completed before promoting rung 1."
+next_action: "Start a fresh campaign session, reset only its in-memory billed usage, preflight the composed claude-haiku + smoke config, and run one pinned regex-log trial to test the candidate under the fixed $0.15 envelope before promotion."
 ```
 
 ## Recent experiments — keep at most 10 rows

@@ -27,10 +27,10 @@ The first local-kernel vertical slice is working:
 - a local `run` command that connects a profile, the real tool loop, isolated
   Git checkpoints, cost limits, and replayable traces.
 
-An intentionally narrow Harbor integration spike is in progress before the
-headless session server: package Gapmeter for Linux, run one pinned
-Terminal-Bench 2 task, retain its evidence, and replay it locally. The full
-Harbor runner, headless session server, matrix reports, and published benchmark
+The narrow Harbor integration is working: a generic runner composes a static
+Terminal-Bench task, any checked-in engine profile, and a reusable budget
+preset; it retains the resolved configuration and replay evidence for each
+trial. The headless session server, matrix reports, and published benchmark
 rows remain under construction. No benchmark claims are published yet. See the
 evidence-gated [roadmap](docs/roadmap.md) for the build order and acceptance
 criteria.
@@ -53,6 +53,7 @@ npx bun src/cli.ts doctor
 npx bun src/cli.ts run --workspace ../snake-game --init \
   "Build a playable Snake game using HTML, CSS, and JavaScript."
 npx bun run build:linux
+npx bun run eval:harbor -- --list-engines --list-presets
 npx bun run --silent analyze:harbor path/to/harbor/jobs-directory
 npx bun src/cli.ts trace path/to/run.jsonl
 npx bun src/cli.ts replay path/to/run.jsonl --data-dir /tmp/gapmeter-replay

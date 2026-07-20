@@ -1,50 +1,61 @@
-# Terminal-Bench 2 integration smoke
+# Terminal-Bench 2 integration and comparison guide
 
-This runbook exercises Gapmeter through Harbor on one pinned Terminal-Bench 2
-task. Its purpose is to prove the integration boundary: dataset resolution,
-container startup, agent installation, live model execution, Harbor verification,
-artifact retention, and offline replay.
+This guide exercises Gapmeter through Harbor on a pinned Terminal-Bench 2 task.
+It covers dataset resolution, container startup, agent installation, live model
+execution, Harbor verification, artifact retention, fast analysis, and offline
+replay.
 
-One attempt on one deliberately selected task is plumbing evidence, not a
-benchmark result, leaderboard submission, pass-rate estimate, or model-quality
-claim. The fixed slice metadata lives in
-[`smoke.json`](../evals/terminal-bench-2/smoke.json), and the directly runnable
-Harbor configuration lives in
-[`harbor-haiku-smoke.json`](../evals/terminal-bench-2/harbor-haiku-smoke.json).
+One attempt on one deliberately selected task is integration evidence. It is
+not a benchmark result, leaderboard submission, pass-rate estimate, or broad
+model-quality claim. Negative results remain evidence and must not be deleted
+because they are inconvenient.
 
-## Pinned inputs
+## Composition model
 
-- Harbor `0.20.0`.
-- Dataset `terminal-bench/terminal-bench-2`, revision `1`, pinned to the exact
-  digest below.
-- Dataset digest
-  `sha256:c6fc2e2382c1dbae99b2d5ecd2f4f4a60c3c01e0d84642d69b4afd92e99d078b`.
-- Task `terminal-bench/regex-log`.
-- One attempt (`-k 1`) and one concurrent trial (`-n 1`).
-- Gapmeter profile `claude-haiku`, resolving exactly to
-  `anthropic/claude-haiku-4-5-20251001`.
-- Sixteen turns, 4,096 maximum output tokens per response, a `$0.15` estimated
-  run-cost cap, no retries, and Gapmeter's network tool allowance disabled.
-- Default orchestration `git_tree_validation_finalization_v2`, with one bounded
-  validation request after the latest workspace mutation and a 512-token,
-  tool-free final-response reserve.
+Gapmeter does not maintain one Harbor job JSON for every model and budget
+combination. The generic runner composes three versioned inputs:
 
-Do not silently move this smoke to a newer Harbor or dataset revision. Change
-the metadata file and this runbook together, retain the new lock, and review the
-result as a different experiment.
+| Dimension | Owns | Current default |
+|---|---|---|
+| Benchmark | Dataset and digest, task, attempts, concurrency, retries, container | [`harbor-regex-log.json`](../evals/terminal-bench-2/harbor-regex-log.json) |
+| Engine | Vendor provenance, API adapter, exact model, endpoint, API-key variable, context/output defaults, pricing | `profiles/<engine>.toml` |
+| Preset | Turn, output-token, USD, and network envelope | `evals/harbor/presets/<preset>.json` |
 
-## Prerequisites
+```text
+benchmark × engine × preset → resolved-harbor-config.json → Harbor job
+```
 
-You need Docker running, `uv`, Python 3.12 or newer, and Bun. This machine's
-`uv` default interpreter is Python 3.11, so select the installed Python 3.13
-explicitly when installing Harbor. From the Gapmeter repository:
+The static benchmark has an empty `agents` list. At run time, the selected
+engine profile supplies exactly one Gapmeter agent and its provider-key
+placeholder. The preset supplies the operational limits. This separation makes
+engine comparisons auditable: changing `--engine claude-sonnet` to
+`--engine kimi-k3` does not silently change the dataset, task, attempts, or
+resource envelope.
+
+The default benchmark pins:
+
+- Harbor `0.20.0`;
+- dataset `terminal-bench/terminal-bench-2`;
+- digest
+  `sha256:c6fc2e2382c1dbae99b2d5ecd2f4f4a60c3c01e0d84642d69b4afd92e99d078b`;
+- task `terminal-bench/regex-log`;
+- one attempt, one concurrent trial, and no retries; and
+- a Docker environment deleted after artifact synchronization.
+
+Do not silently move the benchmark to another Harbor release, dataset digest,
+or task. A change to any of those is a different experiment and should be
+reviewed as such.
+
+## Prerequisites and build
+
+You need Docker, `uv`, Python 3.12 or newer, and Bun. Install Harbor with the
+pinned interpreter and version:
 
 ```sh
 docker info
 uv --version
 python3 --version
 npx --yes bun install --frozen-lockfile
-npx --yes bun run check
 uv tool install --python 3.13 "harbor==0.20.0"
 harbor --version
 ```
@@ -52,56 +63,96 @@ harbor --version
 `harbor --version` must report `0.20.0`. Start Docker Desktop first if
 `docker info` cannot reach the daemon.
 
-The host Python above runs Harbor itself. It is not inherited by benchmark
-containers. During agent setup, the Gapmeter adapter provisions and verifies a
-small container runtime baseline (`python3`, Git, tar, and SHA-256 tooling)
-using the task image's supported package manager, then records the resolved
-versions in `runtime.json`. This does not install packages globally on the Mac.
-
-Build and verify the Linux executable before the custom-agent run:
+Build and verify the installed-agent executable before a custom-agent run:
 
 ```sh
+npx --yes bun run check
+npx --yes bun run test:harbor
 npx --yes bun run build:linux
 npx --yes bun run verify:linux
-uv run --python 3.13 --with "harbor==0.20.0" \
-  python -m unittest discover -s evals/harbor -p 'test_*.py'
 npx --yes bun run validate:harbor
 ```
 
-The build writes `gapmeter` and `manifest.json` under both `dist/linux-x64/`
-and `dist/linux-arm64/`. The Harbor adapter reads `uname -m` inside each task
-container and uploads the matching verified artifact; this works with both
-x86-64 workers and Apple Silicon's default ARM64 containers. Both `dist/` and
-Harbor's `jobs/` output are intentionally ignored. A dirty build is fine for
-local integration work because the manifest records it, but it must not be used
-for a published benchmark row.
+The build emits verified x86-64 and ARM64 Linux artifacts. The Harbor adapter
+reads the task container architecture and uploads the matching executable. This
+supports both x86-64 workers and Apple Silicon's default ARM64 containers; it is
+unrelated to whether a local model uses CPU, Metal, or MLX.
 
-## Provider secret
+`validate:harbor` composes the static benchmark with `claude-haiku` and the
+`smoke` preset, then uses `--print-config`. It does not start Docker, execute a
+benchmark task, or contact a model provider.
 
-The oracle run does not need an Anthropic key. The Gapmeter run does. Copy the
-safe example and replace its placeholder using your editor:
+A build manifest records the source commit, tree, and dirty state. Dirty builds
+are useful during local iteration but must not be presented as published,
+reproducible benchmark rows.
+
+## Provider secrets
+
+The oracle does not need a model-provider key. A Gapmeter trial does. Create an
+ignored local file:
 
 ```sh
 cp .env.example .env
 chmod 600 .env
-```
-
-`.env` and `.env.*` are ignored. Confirm that before adding a real key:
-
-```sh
 git check-ignore .env
 ```
 
-Never put the key in `smoke.json`, a model profile, a Harbor job committed to
-Git, a task prompt, or a Git bundle. The committed Harbor config contains only
-the literal placeholder `${ANTHROPIC_API_KEY}`. `--env-file .env` resolves it at
-runtime and Harbor scopes the value to the agent environment; neither the
-resolved Gapmeter configuration nor retained traces should contain it.
+The example contains placeholders for:
 
-## 1. Prove the task with Harbor's oracle
+- `ANTHROPIC_API_KEY` for `claude-haiku` and `claude-sonnet`;
+- `MOONSHOT_API_KEY` for `kimi-k2.7` and `kimi-k3`;
+- `ZAI_API_KEY` for `glm-5.2`; and
+- `DEEPSEEK_API_KEY` for `deepseek`.
 
-Use a dedicated jobs parent so the oracle and billed Gapmeter run cannot be
-confused:
+Replace only the keys you intend to use. The runner reads the selected profile
+and exposes only its named key to the Harbor agent. Never place a real key in a
+profile, benchmark, preset, task prompt, command argument, resolved config,
+trace, archive, Git bundle, or commit.
+
+The generated config contains a literal `${VARIABLE_NAME}` placeholder, not the
+secret. `--env-file .env` lets Harbor resolve that placeholder at runtime. The
+runner defaults to `.env`; use `--env-file <path>` only for another ignored,
+permission-restricted secret file.
+
+## Catalog and non-billable preflight
+
+List both selectable dimensions:
+
+```sh
+npx --yes bun run eval:harbor -- --list-engines --list-presets
+```
+
+The built-in presets currently resolve as follows:
+
+| Preset | Max turns | Max output tokens | USD stop threshold | Agent network |
+|---|---:|---:|---:|---|
+| `smoke` | 16 | 4,096 | $0.15 | Disabled |
+| `success` | 128 | Selected profile default | $1,000 | Disabled |
+
+Preview the exact Harbor configuration before spending money:
+
+```sh
+npx --yes bun run eval:harbor -- \
+  --engine claude-haiku \
+  --preset smoke \
+  --print-config
+```
+
+`--print-config` validates composition and Harbor's schema, then exits. It does
+not create a job or make a provider call. Inspect these fields before a live
+run:
+
+- dataset name, digest, and exactly one task;
+- one attempt, one concurrent trial, and zero retries;
+- exact provider/model and engine profile ID;
+- maximum turns, per-response output tokens, and USD stop threshold;
+- network policy; and
+- the API-key environment variable name, never its value.
+
+## Prove the task with Harbor's oracle
+
+Use a dedicated jobs directory so oracle evidence cannot be confused with a
+billable Gapmeter run:
 
 ```sh
 harbor run \
@@ -114,187 +165,202 @@ harbor run \
   --jobs-dir ./jobs/terminal-bench-2/regex-log-oracle
 ```
 
-Inspect the created job's singular `result.json`. Stop if the oracle's raw
-reward is not numeric `1`; a failing oracle means the dataset, container, or
-verifier path is not ready for an agent comparison.
-
-## 2. Run Gapmeter once
-
-The runnable job config pins the custom installed-agent import path, task,
-model, limits, secret placeholder, attempts, concurrency, retries, and jobs
-directory. Run Harbor from the repository root and set `PYTHONPATH` to that
-exact checkout so the installed Harbor interpreter can import the local
-`evals` package. This value is for the host-side import only and is not a
-provider secret. The repeated CLI limits and jobs directory are deliberate
-operator-visible checks against an accidental config edit:
+Analyze the result locally:
 
 ```sh
-PYTHONPATH="$(pwd -P)" harbor run \
-  -c evals/terminal-bench-2/harbor-haiku-smoke.json \
-  --env-file .env \
-  -k 1 \
-  -n 1 \
-  --max-retries 0 \
-  --jobs-dir ./jobs/terminal-bench-2/regex-log-gapmeter-haiku
+npx --yes bun run --silent analyze:harbor \
+  ./jobs/terminal-bench-2/regex-log-oracle
 ```
 
-The run is billable. Keep `-k 1 -n 1` for the integration smoke. Do not add
-retries or more tasks until the one trial's raw output and replay evidence have
-been inspected.
+Stop if the oracle's raw reward is not numeric `1`. A failing oracle means the
+dataset, container, or verifier path is not ready for an agent comparison.
 
-## 3. Inspect and replay the evidence
+## Run one reproducible Gapmeter trial
 
-Keep the entire Harbor job directory. It must contain or collect all of the
-following before the G4 smoke acceptance check can pass:
+When establishing a working baseline matters more than minimizing cost, run
+Sonnet with the `success` envelope and analyze it immediately:
 
-- job and trial `result.json` files;
-- the generated `lock.json`;
-- the Gapmeter summary and native `gapmeter/traces/<run-id>.jsonl`;
-- the matching content-addressed `gapmeter/blobs/` directory;
-- the Linux executable's build manifest;
-- the container runtime manifest recording the provisioned Python and Git
-  versions; and
-- the task workspace Git bundle plus initial/final workspace archives.
+```sh
+npx --yes bun run eval:harbor -- \
+  --engine claude-sonnet \
+  --preset success \
+  --analyze
+```
 
-For scoring, preserve Harbor's raw reward and apply only this mapping:
+The runner prints all resolved identities and limits before Harbor starts. It
+creates a fresh timestamped jobs directory, writes
+`resolved-harbor-config.json` inside it, launches Harbor with the selected
+secret placeholder, and invokes the local fast analyzer after Harbor exits.
+
+The live run is billable. `--analyze` itself is offline and non-billable; it
+does not turn the preceding model run into a dry run.
+
+Run the exact same benchmark and preset against Kimi K3 by changing one flag:
+
+```sh
+npx --yes bun run eval:harbor -- \
+  --engine kimi-k3 \
+  --preset success \
+  --analyze
+```
+
+Use a smaller envelope for plumbing checks:
+
+```sh
+npx --yes bun run eval:harbor -- \
+  --engine claude-haiku \
+  --preset smoke \
+  --analyze
+```
+
+The `success` preset is deliberately extreme: it selects each engine profile's
+configured default output limit, allows 128 turns, and stops after observed
+cost crosses $1,000. This is a safety fuse, not expected spend or a strict
+prepaid cap. Gapmeter receives usage only after a provider response, so one
+response can cross the threshold before the run stops. Provider rate limits,
+account limits, and available credit can still stop a run earlier.
+
+Do not increase attempts, concurrency, or retries merely because a stochastic
+trial failed. First classify the result and form a specific, benchmark-neutral
+harness hypothesis.
+
+## Controlled overrides
+
+Presets make comparisons legible, so prefer them unchanged. For a deliberate
+experiment, override individual values at the command line rather than editing
+a tracked benchmark:
+
+```sh
+npx --yes bun run eval:harbor -- \
+  --engine claude-sonnet \
+  --preset success \
+  --max-turns 64 \
+  --max-tokens profile \
+  --max-usd 100 \
+  --task terminal-bench/regex-log \
+  --jobs-dir ./jobs/terminal-bench-2/my-fresh-run \
+  --analyze
+```
+
+- `--max-turns` accepts a positive integer.
+- `--max-tokens` accepts a positive integer or `profile`.
+- `--max-usd` accepts a finite non-negative number.
+- `--task` changes the sole task while keeping the benchmark's pinned dataset.
+- `--jobs-dir` must identify a new or empty directory.
+- `--benchmark` selects another static, model-free Harbor benchmark.
+- `--print-config` resolves and validates without running.
+
+The runner refuses a non-empty jobs directory, preventing accidental mixing of
+trials. Its generated `resolved-harbor-config.json` is inside ignored `jobs/`
+and records the actual composition. Preserve it with the job evidence; do not
+promote it as a new source-of-truth benchmark definition.
+
+For fair comparisons, change one dimension at a time. If an override differs,
+name and report it; two runs using a preset name but different overrides do not
+share the same resource envelope.
+
+## Scoring and fast analysis
+
+Preserve Harbor's raw reward and apply only this pass mapping:
 
 ```text
 passed = rawReward === 1
 ```
 
-Any other reward is not a pass. Agent exit status, a confident final message,
-or the presence of output files cannot override Harbor's verifier reward.
+Any other reward is not a pass. Agent exit status, a confident completion
+message, or the existence of a deliverable cannot override Harbor's verifier.
 
-Inspect either a job or trial result without rewriting it:
-
-```sh
-python3 -m evals.harbor.inspect_result \
-  /path/to/harbor/job-or-trial/result.json
-```
-
-For the normal harness-tuning loop, use the compact failure brief instead. It
-accepts the directory passed to Harbor's `--jobs-dir`, the generated job or
-trial directory, or a `result.json` path:
+`--analyze` runs the compact failure brief automatically. It can also be run
+later against the parent jobs directory, generated job directory, trial
+directory, or a `result.json` path:
 
 ```sh
 npx --yes bun run --silent analyze:harbor \
-  ./jobs/terminal-bench-2/regex-log-gapmeter-haiku
+  ./jobs/terminal-bench-2/NEW-RUN
 ```
 
-The default output is intentionally one screen: authoritative reward and
-exception state, the Gapmeter stop reason and accounting, verifier test counts
-and its concise assertion, workspace mutations, orchestration phases,
-no-progress streaks, terminal tool errors, and context compression. It reads
-the structured CTRF verifier report and trace events; it does not print model
-messages, tool arguments, blob bodies, or package-install logs.
+The one-screen output includes authoritative reward and exception state,
+Gapmeter stop reason and accounting, verifier test counts and concise failure,
+workspace mutations, orchestration phases, no-progress streaks, terminal tool
+errors, and context compression. It does not make provider calls or dump model
+messages, tool arguments, blob bodies, or installation logs.
 
-Compare a new run with the prior run without manually diffing either trace:
+Compare two runs without manually diffing traces:
 
 ```sh
 npx --yes bun run --silent analyze:harbor \
-  ./jobs/terminal-bench-2/regex-log-gapmeter-haiku-new \
-  --compare ./jobs/terminal-bench-2/regex-log-gapmeter-haiku-old
+  ./jobs/terminal-bench-2/NEW-RUN \
+  --compare ./jobs/terminal-bench-2/PREVIOUS-RUN
 ```
 
-Add `--json` when feeding the report to another script. A failed verifier is
-reported as data and does not make the inspection command fail. Reserve full
-trace or verifier-output inspection for cases where the brief reports an
-integrity warning, an infrastructure exception, or an unexplained regression.
+Add `--json` for a machine-readable report. A verifier failure is reported as
+data and does not make the analyzer itself fail. Inspect full traces or verifier
+output only when the brief reports an integrity warning, infrastructure
+exception, or unexplained regression.
 
-After extracting the Gapmeter data directory so `traces/` and `blobs/` are
-siblings, replay the retained trace into a fresh local directory:
+## Required retained evidence
+
+Keep the whole Harbor job directory. It must contain or collect:
+
+- job and trial `result.json` files;
+- Harbor's generated `lock.json`;
+- the runner's `resolved-harbor-config.json`;
+- Gapmeter summary and native `gapmeter/traces/<run-id>.jsonl`;
+- the matching content-addressed `gapmeter/blobs/` directory;
+- Linux build manifest and task-container runtime manifest; and
+- task workspace Git bundle plus initial and final workspace archives.
+
+Harbor's viewer exposes the complete job UI:
 
 ```sh
+harbor view ./jobs/terminal-bench-2/NEW-RUN
+```
+
+`jobs/`, `.env`, `dist/`, and local replay data are ignored because they may
+contain prompts, source, tool output, and billed-run metadata. Ignored does not
+mean disposable: retain evidence locally until the experiment has been
+classified and any intended publication artifact has been explicitly scrubbed.
+
+## Deterministic replay
+
+Extract the trace path from the analyzer, then replay into a fresh directory:
+
+```sh
+GAPMETER_TRACE_PATH="$(
+  npx --yes bun run --silent analyze:harbor \
+    ./jobs/terminal-bench-2/NEW-RUN \
+    --json | jq -r '.brief.trials[0].evidence.trace'
+)"
+GAPMETER_REPLAY_DIR="/tmp/gapmeter-replay-$(date +%Y%m%d-%H%M%S)"
+
 npx --yes bun src/cli.ts replay \
-  /path/to/extracted-gapmeter-data/traces/RUN_ID.jsonl \
-  --data-dir /tmp/gapmeter-regex-log-replay \
+  "$GAPMETER_TRACE_PATH" \
+  --data-dir "$GAPMETER_REPLAY_DIR" \
   --json
 ```
 
-Acceptance requires semantic equality and zero live provider and real tool
-calls. Replay does not load `.env`; if you also exported the key separately,
-unset it before replay to make the provider-free boundary obvious.
+Acceptance requires `verified: true`, `liveProviderCalls: 0`, and
+`liveToolCalls: 0`. Replay does not load `.env` and spends no provider credits.
+It re-executes the orchestration strategy recorded in the trace rather than
+silently substituting the current default.
 
-Only after this smoke passes should the project freeze a representative task
-list and build a baseline-versus-policy matrix. Negative results remain part of
-the evidence and must not be removed from the retained job.
+## Result classification
 
-## Diagnostic zero and the generic harness response
+Classify a failed trial before changing code:
 
-The first run after container-runtime provisioning produced a useful negative
-result: Harbor reported one trial, zero exceptions, and raw reward `0`. Python
-and Git were available in the task container, and the model successfully ran
-multiple Python experiments, so this was no longer an adapter or dependency
-failure. The agent left the final workspace empty and never created the required
-`regex.txt`. Post-response accounting reached `$0.151723` against the `$0.15`
-cap, Gapmeter stopped before executing the next proposed tool call, and the
-verifier assigned zero because `/app/regex.txt` did not exist.
+- **Infrastructure or adapter failure:** Harbor exception, installation
+  failure, missing runtime, authentication failure, provider transport error,
+  corrupt or missing artifacts, or replay mismatch.
+- **Harness-control failure:** missing workspace mutation, malformed or
+  truncated tool call, unbounded no-progress behavior, unsafe tool rejection,
+  context loss, or completion/finalization failure.
+- **Task/model capability failure:** healthy integration and control flow, but
+  the verifier rejects a semantically wrong deliverable.
+- **Pass:** raw reward `1`, no exception, complete evidence, and verified
+  offline replay.
 
-That run exposed a general failure mode: an agent can spend its bounded run on
-scratch-only investigation without producing a persistent deliverable. The
-first workspace-progress policy fixed that failure, but the next paid trial
-showed a second generic problem: after creating a draft, the agent could keep
-making successful no-change probes, exhaust the turn reserve, and use its final
-response to request another tool instead of finishing. Orchestration v2 handles
-both failures without containing the `regex-log` answer, its expected filename,
-or benchmark-specific verifier knowledge:
-
-- Gapmeter takes a baseline Git checkpoint and records each checkpoint's Git
-  tree fingerprint. A successful tool call counts as progress only when the
-  workspace tree actually changes; tool success and model prose are not treated
-  as proof of a deliverable.
-- The default system prompt requires the agent to derive an acceptance checklist
-  from every explicit task requirement and validate each item against the final
-  workspace. It calls for relevant positive, negative, and boundary cases and
-  both relative orders whenever the task does not constrain order.
-- After two consecutive no-progress turns or 25% of the USD budget, the default
-  orchestration policy enters `draft_required`. If the tree still matches the
-  baseline, it offers a direct-write tool and requires the model to create the
-  smallest viable requested deliverable. A forced draft takes precedence over a
-  response-only reserve when no persistent artifact exists.
-- Once the tree changes, `git_tree_validation_finalization_v2` treats the latest
-  mutation as the validation boundary. The default
-  `validationTurnsAfterMutation: 1` permits one bounded validation request or
-  inspection. The following finalization request may apply only a known critical
-  correction, not open another exploratory branch; a correction is a new
-  mutation and therefore resets the one-request validation allowance.
-- After bounded validation and correction/finalization are consumed, or on the
-  literal last turn when an artifact exists, the policy enters `final_response`.
-  It offers an empty tool list, sets tool choice to `none`, caps the response at
-  `finalResponseMaxTokens: 512`, and asks only for a concise completion summary.
-  Text returned early during `validate` or `finalize` is deferred to this
-  separate response-only request. A provider tool call—or a tool-call stop
-  signal with no parsed call—at this boundary is a controlled abort, not an
-  executable tool request or a successful completion.
-- A text-only completion is rejected while the Git tree still matches the
-  baseline. The model receives explicit corrective feedback; three unsuccessful
-  finalization interventions cause a controlled halt instead of unbounded
-  scratch work.
-- Context assembly treats every assistant tool-call message and its matching
-  tool-result message as one atomic exchange. It never retains one half without
-  the other. Older failed branches can be replaced by deterministic hashed
-  summaries while the original instruction, system prompt, and recent exchanges
-  remain available; the workspace is identified as the source of truth.
-- Quoted here-document bodies are treated as literal input data by the
-  containment lexer, preventing Python strings such as `\\ttest` from being
-  misclassified as foreign absolute paths. Surrounding shell commands and
-  unquoted here-documents remain subject to containment checks.
-
-The resolved context and orchestration strategies, thresholds, and limits are
-stored in `run.start.resolvedConfig`. Git tree fingerprints, per-turn progress,
-context evictions, compactions, and per-request orchestration decisions are also
-trace events. V2 requests additionally record the phase, tool mode, remaining
-validation allowance, and whether the final response is reserved.
-
-Offline replay always reloads the recorded strategy; it does not substitute the
-current default. A trace recorded with `git_tree_finalization_v1` runs through
-the exact legacy policy branch and omits v2-only decision fields, preserving
-semantic event equality. A v2 trace replays the validation and response-reserve
-decisions above. Replaying a v1 trace proves that historical run is reproducible;
-it does not retrofit or measure v2 behavior. Measuring v2 requires a fresh
-Harbor trial, while replay itself still makes no provider or real tool calls.
-
-These safeguards have automated local coverage, but no paid Harbor trial has
-been run with orchestration v2 yet. Therefore the latest diagnostic raw reward
-remains `0`, and G4 must not be described as passing until a fresh v2 trial and
-its offline replay are inspected.
+For a harness failure, state one evidence-backed, benchmark-neutral hypothesis,
+add a deterministic regression test, make the smallest generic change, run all
+non-billable checks, and only then launch another single trial. Do not encode a
+benchmark answer or verifier fixture in the harness. Promote to harder tasks or
+larger task lists only after the current rung passes with reproducible evidence.

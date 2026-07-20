@@ -1,25 +1,31 @@
 # Terminal-Bench 2 command cookbook
 
-This is the copy-paste runbook for Gapmeter's pinned one-task
-Terminal-Bench 2 smoke test. Run every command from the Gapmeter repository
-root—the directory containing `package.json`.
+This is the copy-paste runbook for Gapmeter's pinned, one-task Terminal-Bench 2
+integration test. Run every command from the Gapmeter repository root—the
+directory containing `package.json`.
 
-To hand the full run-analyze-fix-promote loop to a fresh coding-agent chat, use
-the [fresh-agent harness assignment](AGENT-HARNESS-LOOP.md). It includes the
-spending boundary, benchmark-integrity rules, progression ladder, and bounded
-rolling checkpoint needed to resume without the previous chat context.
+The generic runner composes three independent inputs:
 
-The smoke uses:
+| Input | Selects | Default source |
+|---|---|---|
+| Benchmark | Dataset digest, task, attempts, concurrency, retries, and container | [`harbor-regex-log.json`](harbor-regex-log.json) |
+| Engine | Provider, exact model, API-key variable, pricing, and model limits | `profiles/<engine>.toml` |
+| Preset | Turn, output-token, USD, and network limits | `evals/harbor/presets/<preset>.json` |
 
-- Harbor `0.20.0`;
-- `terminal-bench/terminal-bench-2` at the digest pinned in
-  [`harbor-haiku-smoke.json`](harbor-haiku-smoke.json);
-- task `terminal-bench/regex-log`;
-- Anthropic Haiku with 16 turns and a `$0.15` Gapmeter cost cap; and
-- one attempt, one concurrent trial, and no retries.
+In short:
 
-For the rationale, evidence requirements, and security boundaries, read the
-full [benchmarking guide](../../docs/benchmarking.md).
+```text
+benchmark × engine × preset → resolved Harbor config → one trial → fast analysis
+```
+
+The benchmark file is deliberately model-free: its `agents` list is empty.
+Choose a model with `--engine` and a resource envelope with `--preset`; do not
+create a copied Harbor config for each model.
+
+For the full evidence, security, and interpretation rules, see the
+[benchmarking guide](../../docs/benchmarking.md). To hand the iterative
+run-analyze-fix-promote loop to a fresh coding-agent task, use the
+[fresh-agent harness assignment](AGENT-HARNESS-LOOP.md).
 
 ## 1. One-time setup
 
@@ -35,7 +41,7 @@ harbor --version
 
 `harbor --version` should report `0.20.0`.
 
-Create the local provider-secret file:
+Create the ignored provider-secret file:
 
 ```sh
 cp .env.example .env
@@ -43,18 +49,21 @@ chmod 600 .env
 git check-ignore .env
 ```
 
-Open `.env` in your editor and replace the placeholder:
+Open `.env` in your editor and replace the placeholder for every provider you
+intend to run. You only need the key used by the selected engine. For example:
 
 ```dotenv
 ANTHROPIC_API_KEY=your-real-key
+MOONSHOT_API_KEY=your-real-key
 ```
 
-`.env` is ignored by Git. Do not add the key to a model profile, benchmark
-configuration, task prompt, trace, or commit.
+The checked-in example also has safe placeholders for `ZAI_API_KEY` and
+`DEEPSEEK_API_KEY`. Never put a real key in an engine profile, benchmark,
+preset, task prompt, trace, resolved config, or commit.
 
 ## 2. Build and verify Gapmeter
 
-Run this after changing the harness and before starting a billed Harbor trial:
+Run this after changing the harness and before a billable trial:
 
 ```sh
 npx --yes bun run check
@@ -64,14 +73,46 @@ npx --yes bun run verify:linux
 npx --yes bun run validate:harbor
 ```
 
-`build:linux` creates both x86-64 and ARM64 Linux executables. Harbor selects
-the executable matching the task container, including ARM64 containers on
-Apple Silicon.
+`build:linux` creates x86-64 and ARM64 Linux executables. Harbor selects the
+artifact matching the task container, including ARM64 containers on Apple
+Silicon. `validate:harbor` resolves a Haiku smoke configuration and asks Harbor
+to print-validate it; it does not start a trial or call a provider.
 
-## 3. Prove the task with the oracle
+## 3. See the available engines and presets
 
-The oracle does not use the Anthropic key. Run it once when changing the pinned
-dataset or task, or when checking a new Harbor installation:
+```sh
+npx --yes bun run eval:harbor -- --list-engines --list-presets
+```
+
+The two built-in presets are:
+
+| Preset | Turns | Output tokens per response | USD stop threshold | Network tools |
+|---|---:|---:|---:|---|
+| `smoke` | 16 | 4,096 | $0.15 | Disabled |
+| `success` | 128 | Engine profile default | $1,000 | Disabled |
+
+`success` is intentionally permissive and potentially expensive. The USD value
+is a stop threshold checked after each provider response, not a prepaid budget
+or an exact hard cap; one response can cross it. Start with `smoke` when testing
+plumbing. Use `success` only when capability is more important than cost and you
+have explicitly accepted that exposure.
+
+Preview the fully resolved configuration without running a task:
+
+```sh
+npx --yes bun run eval:harbor -- \
+  --engine claude-haiku \
+  --preset smoke \
+  --print-config
+```
+
+`--print-config` is non-billable. It validates the composed configuration but
+does not require the selected provider key to be real.
+
+## 4. Prove the pinned task with the oracle
+
+The oracle does not use a provider key. Run it once after changing the dataset
+digest or task, or when checking a new Harbor installation:
 
 ```sh
 harbor run \
@@ -91,134 +132,124 @@ npx --yes bun run --silent analyze:harbor \
   ./jobs/terminal-bench-2/regex-log-oracle
 ```
 
-Stop if the oracle does not report reward `1`.
+Stop if the oracle does not report raw reward `1`.
 
-## 4. Run one Gapmeter trial
+## 5. Run and analyze one Gapmeter trial
 
-Use a new directory name for every harness variant so results are never mixed.
-This example creates a timestamped directory and keeps its path in the current
-shell session:
+For a success-first Sonnet baseline:
 
 ```sh
-GAPMETER_JOB_DIR="./jobs/terminal-bench-2/regex-log-gapmeter-haiku-$(date +%Y%m%d-%H%M%S)"
-
-PYTHONPATH="$(pwd -P)" harbor run \
-  -c evals/terminal-bench-2/harbor-haiku-smoke.json \
-  --env-file .env \
-  -k 1 \
-  -n 1 \
-  --max-retries 0 \
-  --jobs-dir "$GAPMETER_JOB_DIR"
+npx --yes bun run eval:harbor -- \
+  --engine claude-sonnet \
+  --preset success \
+  --analyze
 ```
 
-This is the billable step. The committed configuration supplies the model,
-task, turn limit, token limit, and cost cap. `PYTHONPATH` lets Harbor import the
-adapter from this checkout; it is unrelated to the provider key.
+This is the billable step. The runner prints the benchmark, exact provider and
+model, limits, selected key variable, fresh jobs directory, resolved config
+path, and Harbor command before launch. It automatically chooses a timestamped
+jobs directory and runs the local fast analyzer after Harbor exits.
 
-### Success-first Sonnet run
-
-When establishing a working baseline matters more than minimizing cost, use
-the pinned Sonnet configuration. It still runs exactly one task once with no
-retry, but allows 128 turns, Anthropic's 128,000-token maximum output in every
-phase, the provider's `max` effort setting, and a $1,000 run-cost stop threshold.
-The threshold is a safety fuse, not expected spend, and is checked after each
-provider response. Anthropic defines token/context limits, but not
-Gapmeter turn or dollar maxima; 128 turns and $1,000 are deliberately high,
-finite safety fuses for this single-trial preset. The profile exposes Sonnet's
-1,000,000-token context window; Gapmeter reserves 128,000 tokens for output and
-additional headroom for the system prompt and tool schemas.
+To run the same pinned benchmark and limits with Kimi K3, change only the
+engine:
 
 ```sh
-GAPMETER_JOB_DIR="./jobs/terminal-bench-2/regex-log-gapmeter-sonnet-success-$(date +%Y%m%d-%H%M%S)"
-
-PYTHONPATH="$(pwd -P)" harbor run \
-  -c evals/terminal-bench-2/harbor-sonnet-success.json \
-  --env-file .env \
-  -k 1 \
-  -n 1 \
-  --max-retries 0 \
-  --jobs-dir "$GAPMETER_JOB_DIR"
+npx --yes bun run eval:harbor -- \
+  --engine kimi-k3 \
+  --preset success \
+  --analyze
 ```
 
-## 5. Fast analysis
+The second command reads `MOONSHOT_API_KEY`; it does not use the Anthropic key.
+The benchmark task and preset remain identical, making this a clean engine
+comparison.
 
-Print the one-screen deterministic brief:
+For a cheap Haiku plumbing run instead:
 
 ```sh
-npx --yes bun run --silent analyze:harbor "$GAPMETER_JOB_DIR"
+npx --yes bun run eval:harbor -- \
+  --engine claude-haiku \
+  --preset smoke \
+  --analyze
+```
+
+Every live invocation writes an ignored `resolved-harbor-config.json` inside
+its jobs directory. The file records exactly what ran, contains only the API-key
+environment placeholder, and must never contain the secret value. Do not reuse
+a non-empty jobs directory.
+
+## 6. Override one dimension without editing tracked files
+
+The preset should normally remain intact. For a deliberate experiment, the
+runner accepts:
+
+```sh
+npx --yes bun run eval:harbor -- \
+  --engine claude-sonnet \
+  --preset success \
+  --max-turns 64 \
+  --max-tokens profile \
+  --max-usd 100 \
+  --task terminal-bench/regex-log \
+  --jobs-dir ./jobs/terminal-bench-2/my-fresh-run \
+  --analyze
+```
+
+- `--max-tokens` accepts a positive integer or `profile`.
+- `--task` changes the one selected task while retaining the pinned dataset.
+- `--jobs-dir` must be new or empty.
+- `--env-file` selects an alternative ignored secret file; it defaults to
+  `.env`.
+- `--benchmark` selects a different static, model-free benchmark file.
+- `--print-config` resolves and validates without starting a trial.
+
+Record overrides when comparing results. A benchmark, engine, or preset change
+creates a different experiment even if the task name is unchanged.
+
+## 7. Compare two runs
+
+`--analyze` prints the deterministic one-screen brief for the new run. To
+compare it with an earlier run, use their jobs directories:
+
+```sh
+npx --yes bun run --silent analyze:harbor \
+  ./jobs/terminal-bench-2/NEW-RUN \
+  --compare ./jobs/terminal-bench-2/PREVIOUS-RUN
 ```
 
 The brief reports the authoritative Harbor reward and exception, verifier
 failure excerpt, Gapmeter termination and cost, workspace changes,
 orchestration phases, no-progress streaks, terminal tool errors, and context
-compression. It runs locally, makes no model calls, and does not need the API
-key.
+compression. It is local and makes no provider calls.
 
-If opening a new terminal, set `GAPMETER_JOB_DIR` to the directory used by the
-run first:
-
-```sh
-GAPMETER_JOB_DIR="./jobs/terminal-bench-2/your-run-directory"
-npx --yes bun run --silent analyze:harbor "$GAPMETER_JOB_DIR"
-```
-
-## 6. Compare two harness runs
-
-Point the command at the new run and use `--compare` for the earlier baseline:
+Add `--json` for scripts:
 
 ```sh
 npx --yes bun run --silent analyze:harbor \
-  ./jobs/terminal-bench-2/regex-log-gapmeter-haiku-new \
-  --compare ./jobs/terminal-bench-2/regex-log-gapmeter-haiku-previous
-```
-
-The comparison matches trials by their pinned task identity and reports only
-changed metrics, including reward, exception, stop reason, turns, cost, tokens,
-tool calls, workspace progress, no-progress streaks, and context size.
-
-## 7. Machine-readable analysis
-
-Add `--json` when another script or `jq` will consume the result:
-
-```sh
-npx --yes bun run --silent analyze:harbor \
-  "$GAPMETER_JOB_DIR" \
+  ./jobs/terminal-bench-2/NEW-RUN \
   --json > /tmp/gapmeter-harbor-brief.json
-
-jq '.brief.summary, .brief.trials[0].signals' \
-  /tmp/gapmeter-harbor-brief.json
 ```
 
-JSON comparison uses both flags:
+## 8. Inspect, replay, and retain evidence
+
+Terminal-Bench passes only when the raw numeric reward is exactly `1`. Agent
+exit status, a confident final response, or the existence of an output file
+cannot override the verifier.
+
+Use Harbor's viewer for the full job UI:
 
 ```sh
-npx --yes bun run --silent analyze:harbor \
-  ./jobs/terminal-bench-2/regex-log-gapmeter-haiku-new \
-  --compare ./jobs/terminal-bench-2/regex-log-gapmeter-haiku-previous \
-  --json > /tmp/gapmeter-harbor-comparison.json
+harbor view ./jobs/terminal-bench-2/NEW-RUN
 ```
 
-## 8. Raw reward inspection
-
-Use the smaller scoring-contract inspector when only the untouched raw reward
-and exact pass mapping are needed:
-
-```sh
-python3 -m evals.harbor.inspect_result \
-  "$GAPMETER_JOB_DIR/gapmeter-tb2-regex-log-haiku-smoke"
-```
-
-Terminal-Bench passes only when the raw numeric reward is exactly `1`.
-
-## 9. Deterministic replay
-
-Get the retained trace path from the brief, then replay it into a fresh data
-directory:
+Get the retained trace path from the analyzer and replay it without live model
+or tool calls:
 
 ```sh
 GAPMETER_TRACE_PATH="$(
-  npx --yes bun run --silent analyze:harbor "$GAPMETER_JOB_DIR" --json |
-    jq -r '.brief.trials[0].evidence.trace'
+  npx --yes bun run --silent analyze:harbor \
+    ./jobs/terminal-bench-2/NEW-RUN \
+    --json | jq -r '.brief.trials[0].evidence.trace'
 )"
 GAPMETER_REPLAY_DIR="/tmp/gapmeter-replay-$(date +%Y%m%d-%H%M%S)"
 
@@ -229,25 +260,15 @@ npx --yes bun src/cli.ts replay \
 ```
 
 A valid replay reports `verified: true`, `liveProviderCalls: 0`, and
-`liveToolCalls: 0`. Replay does not load `.env` and does not spend provider
-credits.
+`liveToolCalls: 0`. Replay does not load `.env` and spends no provider credits.
 
-## 10. Open the Harbor results
-
-Use Harbor's viewer for the full job UI:
-
-```sh
-harbor view "$GAPMETER_JOB_DIR"
-```
-
-Keep the entire job directory. `jobs/`, `.env`, `dist/`, and generated replay
-data are intentionally excluded from the Gapmeter Git repository.
+Keep the whole job directory while evaluating a result. `jobs/`, `.env`,
+`dist/`, and generated replay data are intentionally excluded from Git.
 
 ## Optional: cheap local factorial smoke
 
-This checks the local agent loop without Docker or Harbor. Unlike Harbor,
-Gapmeter's local `run` command reads the key from the shell environment, so
-load the ignored `.env` file first:
+This checks the local agent loop without Docker or Harbor. Load the ignored key
+into the shell, then run Haiku directly:
 
 ```sh
 set -a

@@ -1,7 +1,7 @@
 # Harbor integration contract
 
-Gapmeter treats Harbor as the benchmark authority. The eval layer will package
-the Bun kernel as a Linux executable and invoke it through a small Python
+Gapmeter treats Harbor as the benchmark authority. The eval layer packages
+the Bun kernel as a Linux executable and invokes it through a small Python
 `BaseInstalledAgent` adapter inside each task environment.
 
 ## Pinned baseline
@@ -15,7 +15,7 @@ record of the task inputs used by a matrix run.
 
 ## Boundary
 
-The adapter will:
+The adapter:
 
 1. Upload the appropriate Linux Gapmeter executable and resolved configuration.
 2. Execute the kernel in the container's existing work directory.
@@ -23,7 +23,7 @@ The adapter will:
 4. Copy the replay evidence into Harbor's collected artifact boundary.
 5. Populate Harbor's `AgentContext` from that summary after the run.
 
-Harbor will:
+Harbor:
 
 1. Resolve task packages and provision their environments.
 2. Pass the task instruction to the adapter.
