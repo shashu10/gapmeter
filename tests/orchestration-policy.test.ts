@@ -162,6 +162,32 @@ describe("workspace-progress orchestration policy", () => {
     });
   });
 
+  test("audits requested deliverables before accepting an auxiliary workspace change", () => {
+    const policy = new WorkspaceProgressOrchestrationPolicy(v2Config());
+
+    const validate = policy.decide(
+      policyContext({ consecutiveNoProgressTurns: 0 }),
+      EMPTY_TRACE_READER,
+    );
+    expect(validate.control).toContain(
+      "re-read the original task and verify each explicitly requested deliverable exists at its requested path",
+    );
+    expect(validate.control).toContain(
+      "Scratch files, self-authored tests, and other auxiliary artifacts do not satisfy a deliverable requirement.",
+    );
+
+    const finalize = policy.decide(
+      policyContext({ consecutiveNoProgressTurns: 1 }),
+      EMPTY_TRACE_READER,
+    );
+    expect(finalize.control).toContain(
+      "reconcile the final workspace against the original task",
+    );
+    expect(finalize.control).toContain(
+      "Do not count a scratch file, self-authored test, or other auxiliary artifact as a requested deliverable.",
+    );
+  });
+
   test("reserves the literal last turn for the final response after a workspace mutation", () => {
     const decision = new WorkspaceProgressOrchestrationPolicy(v2Config()).decide(
       policyContext({ turn: 8, maxTurns: 8, consecutiveNoProgressTurns: 0 }),
