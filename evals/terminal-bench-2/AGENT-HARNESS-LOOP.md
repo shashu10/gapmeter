@@ -508,17 +508,17 @@ five-rung ladder and is never pruned.
 
 ```yaml
 schema: 1
-updated_utc: "2026-07-20T05:49:15Z"
-status: ready_to_run
-last_completed_step: "The first clean v2 trial was analyzed and replayed; the generic deliverable-audit fix is committed and locally verified."
+updated_utc: "2026-07-20T05:53:50Z"
+status: blocked
+last_completed_step: "The deliverable-audit trial was analyzed and replayed; it produced the requested file but failed semantically with no new generic harness hypothesis."
 
 session:
   session_id: "d6387aa9-a37f-4c00-a87f-6f25756db545"
   started_utc: "2026-07-20T05:43:28Z"
   billed_trial_ceiling: 3
   estimated_ceiling_usd: 0.45
-  billed_trials_used: 1
-  recorded_cost_usd: 0.032892
+  billed_trials_used: 2
+  recorded_cost_usd: 0.076893
 
 rung:
   number: 1
@@ -527,32 +527,32 @@ rung:
   config: "evals/terminal-bench-2/harbor-haiku-smoke.json"
   oracle_job: "jobs/terminal-bench-2/regex-log-oracle"
   oracle_task_digest: "sha256:72f5f52d6b523a00380cb088fcf0ba83a2e2f7b478fdad6515598ab43584e337"
-  previous_same_task_job: "jobs/terminal-bench-2/regex-log-gapmeter-haiku-v2-20260719-234415"
+  previous_same_task_job: "jobs/terminal-bench-2/regex-log-gapmeter-haiku-deliverable-audit-20260719-235046"
   promotion_job: null
 
 promoted_rungs: []
 
 latest:
-  job: "jobs/terminal-bench-2/regex-log-gapmeter-haiku-v2-20260719-234415"
-  result: "jobs/terminal-bench-2/regex-log-gapmeter-haiku-v2-20260719-234415/gapmeter-tb2-regex-log-haiku-smoke/regex-log__cLCZw7L/result.json"
-  trace: "jobs/terminal-bench-2/regex-log-gapmeter-haiku-v2-20260719-234415/gapmeter-tb2-regex-log-haiku-smoke/regex-log__cLCZw7L/agent/gapmeter/traces/01KXZ0WP77ENCQXS0WRRKDF7PM.jsonl"
-  fast_analysis_json: "jobs/terminal-bench-2/regex-log-gapmeter-haiku-v2-20260719-234415/fast-analysis.json"
-  fast_comparison_txt: "jobs/terminal-bench-2/regex-log-gapmeter-haiku-v2-20260719-234415/fast-comparison.txt"
-  replay_json: "jobs/terminal-bench-2/regex-log-gapmeter-haiku-v2-20260719-234415/replay.json"
+  job: "jobs/terminal-bench-2/regex-log-gapmeter-haiku-deliverable-audit-20260719-235046"
+  result: "jobs/terminal-bench-2/regex-log-gapmeter-haiku-deliverable-audit-20260719-235046/gapmeter-tb2-regex-log-haiku-smoke/regex-log__ugLXMXW/result.json"
+  trace: "jobs/terminal-bench-2/regex-log-gapmeter-haiku-deliverable-audit-20260719-235046/gapmeter-tb2-regex-log-haiku-smoke/regex-log__ugLXMXW/agent/gapmeter/traces/01KXZ18BTGXZGTDPQQM1J25VXA.jsonl"
+  fast_analysis_json: "jobs/terminal-bench-2/regex-log-gapmeter-haiku-deliverable-audit-20260719-235046/fast-analysis.json"
+  fast_comparison_txt: "jobs/terminal-bench-2/regex-log-gapmeter-haiku-deliverable-audit-20260719-235046/fast-comparison.txt"
+  replay_json: "jobs/terminal-bench-2/regex-log-gapmeter-haiku-deliverable-audit-20260719-235046/replay.json"
   raw_reward: 0
   exception: null
   verifier: "0/1"
   agent_status: completed
   stop_reason: null
-  turns: "5/16"
-  cost_usd: 0.032892
+  turns: "6/16"
+  cost_usd: 0.044001
   signals:
     - verifier_failure
     - post_mutation_no_progress
   warnings: []
-  build_commit: "77b972152eeba2470d96af3f4a99adcd1693f580"
-  build_tree: "f6912b068c6cf7ba0a4666670ec17c209f4f9e26"
-  binary_sha256: "f27da7f31be68a563f21c9671e21abeccfbfec5102e0f56bb4d97d37e4364879"
+  build_commit: "f8f7767d8c5a6d7beb73615c8929ab9c0f2e5ba9"
+  build_tree: "453be874d845f33a09bfb6f5b342cf6a45f4c82c"
+  binary_sha256: "165a8759c21c541c35b774dd22ed4bcea6523c1eb9306388acb7abca84d528e1"
   build_dirty: false
   replay:
     verified: true
@@ -560,12 +560,11 @@ latest:
     live_tool_calls: 0
 
 candidate:
-  hypothesis: "A generic finalization gap allowed an auxiliary validation artifact to stand in for an explicitly requested deliverable."
-  code_commits:
-    - "251d70c audit requested deliverables before finalizing"
-  validation: "120 Bun tests and 20 Harbor tests"
+  hypothesis: null
+  code_commits: []
+  validation: null
 
-next_action: "Commit this checkpoint, rebuild and validate from the clean commit, then run the second Haiku trial on regex-log and compare it with the latest job."
+next_action: "Do not retry Haiku unchanged. Ask the user whether to approve a different model or resource-envelope experiment; otherwise leave rung 1 blocked as a task/model capability failure."
 ```
 
 ## Recent experiments — keep at most 10 rows
@@ -577,3 +576,4 @@ history and retained job directories preserve it.
 |---|---|---|---|---:|---|---:|---:|---|---|---|
 | 2026-07-20T04:09:16Z | 1 / `regex-log` | `0943489` + dirty | `jobs/terminal-bench-2/regex-log-gapmeter-haiku-progress-fix` | 0 | none | 16/16 | $0.144952 | turn limit, post-mutation no-progress, truncated final tool call | verified, 0 live calls | v2 fixes landed; run clean trial |
 | 2026-07-20T05:46:01Z | 1 / `regex-log` | `77b9721` clean | `jobs/terminal-bench-2/regex-log-gapmeter-haiku-v2-20260719-234415` | 0 | none | 5/16 | $0.032892 | missing requested deliverable; auxiliary test only | verified, 0 live calls | deliverable-audit fix landed; rerun |
+| 2026-07-20T05:53:08Z | 1 / `regex-log` | `f8f7767` clean | `jobs/terminal-bench-2/regex-log-gapmeter-haiku-deliverable-audit-20260719-235046` | 0 | none | 6/16 | $0.044001 | requested file present; semantic mismatch | verified, 0 live calls | capability failure; stop before blind retry |
