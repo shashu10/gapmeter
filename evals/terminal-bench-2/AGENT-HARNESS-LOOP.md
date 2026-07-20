@@ -136,9 +136,22 @@ not spend money to diagnose a failure that local verification already exposes.
 
 ## 3. Select exactly one task
 
-Before **every** oracle or billed attempt, copy `rung.task` from the rolling
-checkpoint into the placeholder below and rerun the entire assignment block.
-This deliberately refreshes the slug, timestamp, and unique job directory:
+For the current `regex-log` rung, the committed config already pins the dataset
+and task. Set only a fresh job directory before every attempt:
+
+```sh
+GAPMETER_STAMP="$(date +%Y%m%d-%H%M%S)"
+GAPMETER_JOB_DIR="./jobs/terminal-bench-2/regex-log-gapmeter-haiku-v2-${GAPMETER_STAMP}"
+```
+
+The historical `regex-log-gapmeter-haiku-runtime-fix` directory is retained
+evidence. Its command shape was correct, but never reuse that jobs directory.
+
+### Later rungs only
+
+When the checkpoint advances beyond `regex-log`, copy `rung.task` into the
+placeholder below before **every** oracle or billed attempt and rerun the entire
+assignment block. This refreshes the slug, timestamp, and unique job directory:
 
 ```sh
 GAPMETER_DATASET='terminal-bench/terminal-bench-2@sha256:c6fc2e2382c1dbae99b2d5ecd2f4f4a60c3c01e0d84642d69b4afd92e99d078b'
@@ -150,12 +163,11 @@ GAPMETER_JOB_DIR="./jobs/terminal-bench-2/${GAPMETER_TASK_SLUG}-gapmeter-haiku-$
 GAPMETER_DATASET_REF="${GAPMETER_DATASET##*@}"
 ```
 
-For the initial checkpoint, the copied task is `terminal-bench/regex-log`.
-When advancing or retrying, rerun all six assignments rather than changing only
-`GAPMETER_TASK` in an old shell. Keep the pinned dataset digest.
+When advancing or retrying a later rung, rerun all six assignments rather than
+changing only `GAPMETER_TASK` in an old shell. Keep the pinned dataset digest.
 
-Before billing, resolve the command without loading `.env`. The filtered JSON
-must show exactly one task and the pinned Haiku model:
+Before billing a later rung, resolve the command without loading `.env`. The
+filtered JSON must show exactly one task and the pinned Haiku model:
 
 ```sh
 env -u ANTHROPIC_API_KEY PYTHONPATH="$(pwd -P)" harbor run \
@@ -235,7 +247,21 @@ use the Anthropic key.
 
 ## 5. Run one billed Haiku trial
 
-Run exactly this command after preflight and config inspection succeed:
+For the current pinned `regex-log` rung, run the known-working config-only form
+after preflight succeeds:
+
+```sh
+PYTHONPATH="$(pwd -P)" harbor run \
+  -c evals/terminal-bench-2/harbor-haiku-smoke.json \
+  --env-file .env \
+  -k 1 \
+  -n 1 \
+  --max-retries 0 \
+  --jobs-dir "$GAPMETER_JOB_DIR"
+```
+
+For a later ladder rung, use the explicit task override after the Section 3
+`--print-config` gate succeeds:
 
 ```sh
 PYTHONPATH="$(pwd -P)" harbor run \
@@ -271,7 +297,7 @@ If the rolling checkpoint's `rung.previous_same_task_job` names a prior job for
 the **same task**, copy that exact path below and save a comparison:
 
 ```sh
-GAPMETER_PRIOR_JOB_DIR='<copy rung.previous_same_task_job here>'
+GAPMETER_PRIOR_JOB_DIR='./jobs/terminal-bench-2/regex-log-gapmeter-haiku-progress-fix'
 test -d "$GAPMETER_PRIOR_JOB_DIR"
 
 npx --yes bun run --silent analyze:harbor \
@@ -280,8 +306,25 @@ npx --yes bun run --silent analyze:harbor \
   tee "$GAPMETER_JOB_DIR/fast-comparison.txt"
 ```
 
+That is the concrete comparison for the current checkpoint. After promotion,
+replace it with the new rung's `previous_same_task_job`. Equivalently, with
+literal directories the compact comparison command is:
+
+```sh
+npx --yes bun run --silent analyze:harbor \
+  ./jobs/terminal-bench-2/NEW-RUN \
+  --compare ./jobs/terminal-bench-2/PREVIOUS-RUN
+```
+
 Do not compare different tasks. The analyzer intentionally exits successfully
 for a verifier failure, so its shell exit status is not a pass gate.
+
+Harbor's terminal summary—such as one trial, zero exceptions, and mean
+`0.000`—establishes that the verifier returned reward `0` without an
+infrastructure exception. It does not explain the failure. The fast analyzer
+reads the retained job and supplies the verifier excerpt, Gapmeter stop reason,
+workspace mutations, orchestration phases, tool errors, and context signals.
+Only inspect the fuller retained evidence when those fields are insufficient.
 
 Read the brief in this order:
 
