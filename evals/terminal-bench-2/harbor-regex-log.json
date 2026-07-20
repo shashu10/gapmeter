@@ -1,0 +1,22 @@
+{
+  "n_attempts": 1,
+  "n_concurrent_trials": 1,
+  "retry": {
+    "max_retries": 0
+  },
+  "environment": {
+    "type": "docker",
+    "delete": true
+  },
+  "agents": [],
+  "datasets": [
+    {
+      "name": "terminal-bench/terminal-bench-2",
+      "ref": "sha256:c6fc2e2382c1dbae99b2d5ecd2f4f4a60c3c01e0d84642d69b4afd92e99d078b",
+      "task_names": [
+        "terminal-bench/regex-log"
+      ],
+      "n_tasks": 1
+    }
+  ]
+}

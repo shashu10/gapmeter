@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "name": "success",
+  "max_turns": 128,
+  "max_tokens": "profile",
+  "max_usd": 1000.0,
+  "allow_network": false
+}

@@ -1,0 +1,225 @@
+"""Resolve and run a Gapmeter Harbor experiment without editing tracked configs."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+from typing import Sequence
+
+from evals.harbor.compose import (
+    DEFAULT_BENCHMARK,
+    REPOSITORY_ROOT,
+    list_engine_profiles,
+    list_run_envelopes,
+    resolve_run,
+)
+
+
+def _token_limit(value: str) -> int | str:
+    if value == "profile":
+        return value
+    try:
+        parsed = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("must be a positive integer or 'profile'") from error
+    if parsed < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer or 'profile'")
+    return parsed
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Compose a static benchmark, an engine profile, and a run preset, "
+            "then launch one reproducible Harbor job."
+        )
+    )
+    parser.add_argument("--engine", help="profile id from profiles/*.toml")
+    parser.add_argument("--preset", default="smoke", help="run preset (default: smoke)")
+    parser.add_argument(
+        "--benchmark",
+        type=Path,
+        default=DEFAULT_BENCHMARK,
+        help="static model-free Harbor benchmark config",
+    )
+    parser.add_argument(
+        "--task",
+        help="override the benchmark's one task while retaining its pinned dataset",
+    )
+    parser.add_argument("--jobs-dir", type=Path, help="unique result parent (default: timestamped)")
+    parser.add_argument("--env-file", type=Path, default=Path(".env"))
+    parser.add_argument("--max-turns", type=int, help="override the selected preset")
+    parser.add_argument(
+        "--max-tokens",
+        type=_token_limit,
+        help="override with an integer or the selected engine profile's default",
+    )
+    parser.add_argument("--max-usd", type=float, help="override the selected preset")
+    parser.add_argument(
+        "--allow-network",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="override the selected preset's agent-network policy",
+    )
+    parser.add_argument(
+        "--analyze",
+        action="store_true",
+        help="run the local fast analyzer after Harbor exits",
+    )
+    parser.add_argument(
+        "--print-config",
+        action="store_true",
+        help="ask Harbor to print the resolved config and exit without running",
+    )
+    parser.add_argument("--list-engines", action="store_true")
+    parser.add_argument("--list-presets", action="store_true")
+    return parser
+
+
+def _print_catalog(*, engines: bool, presets: bool) -> None:
+    if engines:
+        print("ENGINE\tPROVIDER/MODEL\tDEFAULT OUTPUT TOKENS\tAPI KEY")
+        for profile in list_engine_profiles():
+            print(
+                f"{profile.id}\t{profile.harbor_model}\t"
+                f"{profile.default_max_tokens}\t{profile.api_key_env}"
+            )
+    if engines and presets:
+        print()
+    if presets:
+        print("PRESET\tMAX TURNS\tMAX TOKENS\tMAX USD\tNETWORK")
+        for envelope in list_run_envelopes():
+            print(
+                f"{envelope.name}\t{envelope.max_turns}\t{envelope.max_tokens}\t"
+                f"{envelope.max_usd:g}\t{str(envelope.allow_network).lower()}"
+            )
+
+
+def _display_path(path: Path) -> str:
+    try:
+        return str(path.resolve().relative_to(REPOSITORY_ROOT))
+    except ValueError:
+        return str(path.resolve())
+
+
+def _write_config(path: Path, config: dict[str, object]) -> None:
+    path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+
+
+def _env_file_has_credential(path: Path, name: str) -> bool:
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        return False
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("export "):
+            stripped = stripped.removeprefix("export ").lstrip()
+        key, separator, raw_value = stripped.partition("=")
+        if separator and key.strip() == name:
+            value = raw_value.strip().strip("'\"")
+            return bool(value) and not value.startswith("replace-with-your-")
+    return False
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if args.list_engines or args.list_presets:
+        _print_catalog(engines=args.list_engines, presets=args.list_presets)
+        return 0
+    if not args.engine:
+        parser.error("--engine is required unless listing engines or presets")
+
+    try:
+        resolved = resolve_run(
+            engine_id=args.engine,
+            preset=args.preset,
+            benchmark_path=args.benchmark,
+            jobs_dir=args.jobs_dir,
+            max_turns=args.max_turns,
+            max_tokens=args.max_tokens,
+            max_usd=args.max_usd,
+            allow_network=args.allow_network,
+            task_name=args.task,
+        )
+    except ValueError as error:
+        parser.error(str(error))
+
+    harbor = shutil.which("harbor")
+    if harbor is None:
+        parser.error("harbor is not installed or is not on PATH")
+    environment = os.environ.copy()
+    existing_pythonpath = environment.get("PYTHONPATH")
+    environment["PYTHONPATH"] = (
+        f"{REPOSITORY_ROOT}{os.pathsep}{existing_pythonpath}"
+        if existing_pythonpath
+        else str(REPOSITORY_ROOT)
+    )
+
+    if args.print_config:
+        with tempfile.TemporaryDirectory(prefix="gapmeter-harbor-config-") as temporary:
+            config_path = Path(temporary) / "resolved.json"
+            _write_config(config_path, resolved.config)
+            command = [harbor, "run", "-c", str(config_path), "--print-config"]
+            return subprocess.run(command, cwd=REPOSITORY_ROOT, env=environment).returncode
+
+    env_file = args.env_file
+    if not env_file.is_absolute():
+        env_file = REPOSITORY_ROOT / env_file
+    if not env_file.is_file():
+        parser.error(f"environment file does not exist: {env_file}")
+    if not _env_file_has_credential(env_file, resolved.profile.api_key_env):
+        parser.error(
+            f"{env_file} does not contain a non-placeholder "
+            f"{resolved.profile.api_key_env} value"
+        )
+
+    jobs_dir = resolved.jobs_dir
+    if not jobs_dir.is_absolute():
+        jobs_dir = REPOSITORY_ROOT / jobs_dir
+    if jobs_dir.exists() and any(jobs_dir.iterdir()):
+        parser.error(f"jobs directory is not empty; choose a fresh path: {jobs_dir}")
+    jobs_dir.mkdir(parents=True, exist_ok=True)
+    config_path = jobs_dir / "resolved-harbor-config.json"
+    config = dict(resolved.config)
+    config["jobs_dir"] = str(jobs_dir)
+    _write_config(config_path, config)
+
+    command = [harbor, "run", "-c", str(config_path), "--env-file", str(env_file)]
+    print(f"benchmark  {_display_path(resolved.benchmark_path)}")
+    print(f"engine     {resolved.profile.id} ({resolved.profile.harbor_model})")
+    print(f"preset     {resolved.envelope.name}")
+    limits = config["agents"][0]["kwargs"]  # type: ignore[index]
+    print(
+        "limits     "
+        f"{limits['max_turns']} turns · {limits['max_tokens']} max tokens/response · "
+        f"${limits['max_usd']:g} stop threshold · network {str(limits['allow_network']).lower()}"
+    )
+    print(f"api key    {resolved.profile.api_key_env} from {_display_path(env_file)}")
+    print(f"jobs       {_display_path(jobs_dir)}")
+    print(f"config     {_display_path(config_path)}")
+    print(f"command    PYTHONPATH={shlex.quote(str(REPOSITORY_ROOT))} {shlex.join(command)}")
+    sys.stdout.flush()
+
+    completed = subprocess.run(command, cwd=REPOSITORY_ROOT, env=environment)
+    analysis_status = 0
+    if args.analyze:
+        print("\nFast analysis\n")
+        analysis_status = subprocess.run(
+            [sys.executable, "-m", "evals.harbor.failure_brief", str(jobs_dir)],
+            cwd=REPOSITORY_ROOT,
+            env=environment,
+        ).returncode
+    return completed.returncode or analysis_status
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

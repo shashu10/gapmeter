@@ -220,7 +220,7 @@ class GapmeterAgent(BaseInstalledAgent):
         *args: Any,
         engine_id: str = "claude-haiku",
         max_turns: int | str = 16,
-        max_tokens: int | str | None = 4096,
+        max_tokens: int | str | None = None,
         max_usd: float | int | str = 0.10,
         allow_network: bool | str = False,
         binary_path: str | os.PathLike[str] | None = None,
@@ -289,6 +289,9 @@ class GapmeterAgent(BaseInstalledAgent):
         if profile.get("id") != engine_id:
             raise ValueError(f"Engine profile id does not match engine_id {engine_id}")
         self.profile_model = _required_string(profile, "model", "engine profile")
+        self.profile_provider = _required_string(profile, "provider", "engine profile")
+        if not _ENGINE_ID.fullmatch(self.profile_provider):
+            raise ValueError("engine profile provider contains unsupported characters")
         self.profile_adapter = _required_string(profile, "adapter", "engine profile")
         self.api_key_environment = _required_string(profile, "api_key_env", "engine profile")
         if not _ENVIRONMENT_NAME.fullmatch(self.api_key_environment):
@@ -308,9 +311,9 @@ class GapmeterAgent(BaseInstalledAgent):
             raise ValueError("Harbor model_name is required for benchmark provenance")
         if "/" in model_name:
             provider, selected_model = model_name.split("/", maxsplit=1)
-            if provider != self.profile_adapter:
+            if provider != self.profile_provider:
                 raise ValueError(
-                    f"Harbor model provider {provider!r} does not match profile adapter {self.profile_adapter!r}"
+                    f"Harbor model provider {provider!r} does not match profile provider {self.profile_provider!r}"
                 )
         else:
             selected_model = model_name
@@ -399,7 +402,7 @@ class GapmeterAgent(BaseInstalledAgent):
         scoped_key = self.extra_env.get(self.api_key_environment)
         if not scoped_key:
             raise AgentAuthenticationError(
-                f"Agent environment {self.api_key_environment} is required; use the pinned JobConfig and --env-file"
+                f"Agent environment {self.api_key_environment} is required; use the generated JobConfig and --env-file"
             )
 
         self.logs_dir.mkdir(parents=True, exist_ok=True)

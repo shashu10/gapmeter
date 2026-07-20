@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Any
 
 from harbor.agents.installed.base import AgentAuthenticationError, NonZeroAgentExitCodeError
-from harbor.models.job.config import JobConfig
 from harbor.models.agent.context import AgentContext
 
 from evals.harbor.agent import GapmeterAgent
@@ -129,6 +128,7 @@ class AdapterFixture:
             '\n'.join(
                 [
                     'id = "claude-haiku"',
+                    'provider = "anthropic"',
                     'adapter = "anthropic"',
                     'model = "claude-haiku-4-5-20251001"',
                     f'api_key_env = "{name}"',
@@ -177,6 +177,27 @@ class GapmeterAgentTests(unittest.IsolatedAsyncioTestCase):
         self.fixture.binary.write_bytes(b"changed")
         with self.assertRaisesRegex(ValueError, "does not match its build manifest"):
             self.fixture.agent()
+
+    def test_distinguishes_provider_provenance_from_wire_adapter(self) -> None:
+        self.fixture.profile.write_text(
+            "\n".join(
+                [
+                    'id = "claude-haiku"',
+                    'provider = "moonshot"',
+                    'adapter = "openai"',
+                    'model = "kimi-k3"',
+                    'api_key_env = "ANTHROPIC_API_KEY"',
+                    "",
+                ]
+            ),
+            encoding="utf-8",
+        )
+        agent = self.fixture.agent(model_name="moonshot/kimi-k3")
+        self.assertEqual(agent.profile_provider, "moonshot")
+        self.assertEqual(agent.profile_adapter, "openai")
+
+        with self.assertRaisesRegex(ValueError, "does not match profile provider"):
+            self.fixture.agent(model_name="openai/kimi-k3")
 
     async def test_installs_static_artifacts_and_verifies_the_digest(self) -> None:
         agent = self.fixture.agent()
@@ -252,6 +273,14 @@ class GapmeterAgentTests(unittest.IsolatedAsyncioTestCase):
         serialized = json.dumps(environment.commands)
         self.assertNotIn(instruction, serialized)
         self.assertNotIn("test-secret-must-not-be-logged", serialized)
+
+    async def test_omits_the_token_override_when_the_profile_should_supply_it(self) -> None:
+        agent = self.fixture.agent(max_tokens=None)
+        environment = FakeEnvironment()
+        await agent.run("task", environment, AgentContext())  # type: ignore[arg-type]
+
+        launcher = environment.commands[-1]
+        self.assertNotIn("GAPMETER_HARBOR_MAX_TOKENS", launcher["env"])
 
     async def test_rejects_launcher_infrastructure_failure(self) -> None:
         agent = self.fixture.agent()
@@ -478,74 +507,6 @@ class ResultInspectionTests(unittest.TestCase):
             (root / "trial-b" / "result.json").unlink()
             with self.assertRaisesRegex(ValueError, "declares 2 trials but 1"):
                 inspect_result(root)
-
-
-class HarborConfigTests(unittest.TestCase):
-    def test_committed_job_config_pins_the_dataset_task_and_agent(self) -> None:
-        config_path = Path(__file__).resolve().parents[1] / "terminal-bench-2" / "harbor-haiku-smoke.json"
-        config = JobConfig.model_validate_json(config_path.read_text(encoding="utf-8"))
-
-        self.assertEqual(config.n_attempts, 1)
-        self.assertEqual(config.n_concurrent_trials, 1)
-        self.assertEqual(config.retry.max_retries, 0)
-        self.assertEqual(len(config.datasets), 1)
-        self.assertEqual(config.datasets[0].name, "terminal-bench/terminal-bench-2")
-        self.assertEqual(
-            config.datasets[0].ref,
-            "sha256:c6fc2e2382c1dbae99b2d5ecd2f4f4a60c3c01e0d84642d69b4afd92e99d078b",
-        )
-        self.assertEqual(config.datasets[0].task_names, ["terminal-bench/regex-log"])
-        self.assertEqual(len(config.agents), 1)
-        self.assertEqual(config.agents[0].import_path, "evals.harbor.agent:GapmeterAgent")
-        self.assertEqual(config.agents[0].model_name, "anthropic/claude-haiku-4-5-20251001")
-        self.assertEqual(
-            config.agents[0].kwargs,
-            {
-                "engine_id": "claude-haiku",
-                "max_turns": 16,
-                "max_tokens": 4096,
-                "max_usd": 0.15,
-                "allow_network": False,
-            },
-        )
-        self.assertEqual(
-            config.agents[0].env,
-            {"ANTHROPIC_API_KEY": "${ANTHROPIC_API_KEY}"},
-        )
-
-        metadata_path = config_path.with_name("smoke.json")
-        metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
-        self.assertEqual(metadata["agent"]["maxTurns"], 16)
-        self.assertEqual(metadata["agent"]["maxTokens"], 4096)
-        self.assertEqual(metadata["agent"]["maxUsd"], 0.15)
-
-    def test_success_first_sonnet_config_uses_one_pinned_trial_and_large_limits(self) -> None:
-        config_path = (
-            Path(__file__).resolve().parents[1]
-            / "terminal-bench-2"
-            / "harbor-sonnet-success.json"
-        )
-        config = JobConfig.model_validate_json(config_path.read_text(encoding="utf-8"))
-
-        self.assertEqual(config.n_attempts, 1)
-        self.assertEqual(config.n_concurrent_trials, 1)
-        self.assertEqual(config.retry.max_retries, 0)
-        self.assertEqual(config.datasets[0].task_names, ["terminal-bench/regex-log"])
-        self.assertEqual(config.agents[0].model_name, "anthropic/claude-sonnet-5")
-        self.assertEqual(
-            config.agents[0].kwargs,
-            {
-                "engine_id": "claude-sonnet",
-                "max_turns": 128,
-                "max_tokens": 128000,
-                "max_usd": 1000.0,
-                "allow_network": False,
-            },
-        )
-        self.assertEqual(
-            config.agents[0].env,
-            {"ANTHROPIC_API_KEY": "${ANTHROPIC_API_KEY}"},
-        )
 
 
 if __name__ == "__main__":

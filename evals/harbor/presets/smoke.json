@@ -1,0 +1,8 @@
+{
+  "schema_version": 1,
+  "name": "smoke",
+  "max_turns": 16,
+  "max_tokens": 4096,
+  "max_usd": 0.15,
+  "allow_network": false
+}
