@@ -43,6 +43,12 @@ interface CapturedTail {
   readonly truncated: boolean;
 }
 
+interface HereDocument {
+  readonly delimiter: string;
+  readonly quoted: boolean;
+  readonly stripTabs: boolean;
+}
+
 function denied(message: string, code: string, hint: string): ToolExecutionError {
   return new ToolExecutionError(message, {
     failureClass: "permission",
@@ -119,6 +125,129 @@ export function approximateShellWords(command: string): string[] {
   return words;
 }
 
+function hereDocumentsDeclaredBy(line: string): HereDocument[] {
+  const declarations: HereDocument[] = [];
+  let quote: "single" | "double" | undefined;
+  let escaped = false;
+
+  for (let index = 0; index < line.length; index += 1) {
+    const character = line[index];
+    if (character === undefined) continue;
+
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (quote === "single") {
+      if (character === "'") quote = undefined;
+      continue;
+    }
+    if (quote === "double") {
+      if (character === '"') quote = undefined;
+      else if (character === "\\") escaped = true;
+      continue;
+    }
+    if (character === "\\") {
+      escaped = true;
+      continue;
+    }
+    if (character === "'") {
+      quote = "single";
+      continue;
+    }
+    if (character === '"') {
+      quote = "double";
+      continue;
+    }
+    if (character === "#" && (index === 0 || /\s/.test(line[index - 1] ?? "") || ";&|()<>".includes(line[index - 1] ?? ""))) break;
+    if (character !== "<" || line[index + 1] !== "<" || line[index + 2] === "<") continue;
+
+    index += 2;
+    const stripTabs = line[index] === "-";
+    if (stripTabs) index += 1;
+    while (index < line.length && /[ \t]/.test(line[index] ?? "")) index += 1;
+
+    let delimiter = "";
+    let delimiterQuote: "single" | "double" | undefined;
+    let delimiterEscaped = false;
+    let quoted = false;
+    for (; index < line.length; index += 1) {
+      const delimiterCharacter = line[index];
+      if (delimiterCharacter === undefined) continue;
+      if (delimiterEscaped) {
+        delimiter += delimiterCharacter;
+        delimiterEscaped = false;
+        continue;
+      }
+      if (delimiterQuote === "single") {
+        if (delimiterCharacter === "'") delimiterQuote = undefined;
+        else delimiter += delimiterCharacter;
+        continue;
+      }
+      if (delimiterQuote === "double") {
+        if (delimiterCharacter === '"') delimiterQuote = undefined;
+        else if (delimiterCharacter === "\\") {
+          quoted = true;
+          delimiterEscaped = true;
+        } else delimiter += delimiterCharacter;
+        continue;
+      }
+      if (delimiterCharacter === "\\") {
+        quoted = true;
+        delimiterEscaped = true;
+        continue;
+      }
+      if (delimiterCharacter === "'") {
+        quoted = true;
+        delimiterQuote = "single";
+        continue;
+      }
+      if (delimiterCharacter === '"') {
+        quoted = true;
+        delimiterQuote = "double";
+        continue;
+      }
+      if (/\s/.test(delimiterCharacter) || ";&|()<>".includes(delimiterCharacter)) break;
+      delimiter += delimiterCharacter;
+    }
+
+    if (delimiter.length > 0) declarations.push({ delimiter, quoted, stripTabs });
+    index -= 1;
+  }
+  return declarations;
+}
+
+/**
+ * Hide literal, quoted here-document bodies from the containment lexer.
+ *
+ * Bash does not expand a here-document whose delimiter is quoted, so strings
+ * such as Python regex fixtures are input data rather than shell arguments.
+ * Unquoted bodies remain visible because they may contain command expansions.
+ */
+function shellTextForContainment(command: string): string {
+  const lines = command.match(/[^\n]*(?:\n|$)/g)?.filter((line) => line.length > 0) ?? [];
+  const pending: HereDocument[] = [];
+  let result = "";
+
+  for (const line of lines) {
+    const hasNewline = line.endsWith("\n");
+    const content = hasNewline ? line.slice(0, -1) : line;
+    const active = pending[0];
+    if (active !== undefined) {
+      const candidate = active.stripTabs ? content.replace(/^\t+/, "") : content;
+      if (candidate === active.delimiter) pending.shift();
+      else if (!active.quoted) result += content;
+      if (hasNewline) result += "\n";
+      continue;
+    }
+
+    result += line;
+    pending.push(...hereDocumentsDeclaredBy(content));
+  }
+
+  return result;
+}
+
 function possiblePathValues(word: string): string[] {
   const values = [word];
   const equals = word.indexOf("=");
@@ -138,7 +267,8 @@ function hasParentSegment(value: string): boolean {
  * still run inside its Harbor container boundary.
  */
 export async function validateBashCommand(command: string, jail: WorkspaceJail, allowNetwork = false): Promise<void> {
-  const words = approximateShellWords(command);
+  const containmentText = shellTextForContainment(command);
+  const words = approximateShellWords(containmentText);
   for (const word of words) {
     const commandName = basename(word);
     if (commandName === "sudo") {
@@ -155,8 +285,8 @@ export async function validateBashCommand(command: string, jail: WorkspaceJail, 
 
   // Keep an explicit root-destruction rule even though the absolute-path rule
   // below also catches the common spelling.
-  if (/(?:^|[;&|()\s])rm\s+(?=[^\n;&|]*?(?:-[A-Za-z]*r[A-Za-z]*f|-[A-Za-z]*f[A-Za-z]*r|--recursive|--force))[^\n;&|]*?(?:\s|^)--?\s*\/?(?:\*?)\s*(?:$|[;&|])/i.test(command) ||
-      /(?:^|[;&|()\s])rm\s+-(?:rf|fr)\s+\/(?:\*?)(?:\s|$|[;&|])/i.test(command)) {
+  if (/(?:^|[;&|()\s])rm\s+(?=[^\n;&|]*?(?:-[A-Za-z]*r[A-Za-z]*f|-[A-Za-z]*f[A-Za-z]*r|--recursive|--force))[^\n;&|]*?(?:\s|^)--?\s*\/?(?:\*?)\s*(?:$|[;&|])/i.test(containmentText) ||
+      /(?:^|[;&|()\s])rm\s+-(?:rf|fr)\s+\/(?:\*?)(?:\s|$|[;&|])/i.test(containmentText)) {
     throw denied("Destructive root removal is not allowed", "BASH_DENIED_DESTRUCTIVE", "Restrict deletion to an explicit path inside the workspace.");
   }
 
@@ -392,6 +522,7 @@ export const bashTool = defineTool({
   name: "bash",
   description: "Run a workspace-jailed shell command with bounded time and output.",
   sideEffect: "workspace",
+  progressRole: "possible_workspace_write",
   inputSchema: BashInputSchema,
   execute: executeBash,
 });

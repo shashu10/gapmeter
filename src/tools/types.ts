@@ -14,6 +14,13 @@ export type ToolFailureClass = z.infer<typeof ToolFailureClassSchema>;
 export const ToolSideEffectSchema = z.enum(["none", "workspace", "external"]);
 export type ToolSideEffect = z.infer<typeof ToolSideEffectSchema>;
 
+export const ToolProgressRoleSchema = z.enum([
+  "none",
+  "possible_workspace_write",
+  "direct_workspace_write",
+]);
+export type ToolProgressRole = z.infer<typeof ToolProgressRoleSchema>;
+
 export const ToolFailureSchema = z.object({
   failureClass: ToolFailureClassSchema,
   code: z.string().min(1),
@@ -42,6 +49,8 @@ export interface ToolDefinition {
   readonly name: string;
   readonly description: string;
   readonly sideEffect: ToolSideEffect;
+  /** How strongly this tool can be used to force a persistent draft. */
+  readonly progressRole?: ToolProgressRole;
   readonly inputSchema: z.ZodType<unknown>;
   execute(input: unknown, context: ToolExecutionContext): Promise<ToolResult>;
 }
@@ -50,6 +59,7 @@ interface TypedToolDefinition<Schema extends z.ZodType> {
   readonly name: string;
   readonly description: string;
   readonly sideEffect: ToolSideEffect;
+  readonly progressRole?: ToolProgressRole;
   readonly inputSchema: Schema;
   execute(input: z.output<Schema>, context: ToolExecutionContext): Promise<ToolResult>;
 }

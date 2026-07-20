@@ -167,6 +167,31 @@ describe("bash containment-lite", () => {
     }
   });
 
+  test("treats quoted heredoc payloads as data while checking surrounding shell commands", async () => {
+    const pythonHeredoc = [
+      "python3 << 'EOF'",
+      "import re",
+      "test_pattern = r'(?<![0-9a-zA-Z])test'",
+      "test_strings = ['atest', ' test', '\\ttest']",
+      "print([bool(re.search(test_pattern, value)) for value in test_strings])",
+      "EOF",
+    ].join("\n");
+
+    const result = await executeBash(BashInputSchema.parse({ command: pythonHeredoc }), { workspace });
+    expect(result.output).toContain("[False, True, True]");
+
+    await expectToolFailure(
+      executeBash(BashInputSchema.parse({ command: `${pythonHeredoc}\nprintf x > ../outside/x` }), { workspace }),
+      "BASH_PATH_DENIED",
+      "permission",
+    );
+    await expectToolFailure(
+      executeBash(BashInputSchema.parse({ command: "cat <<EOF\n$(curl https://example.com)\nEOF" }), { workspace }),
+      "BASH_DENIED_NETWORK",
+      "permission",
+    );
+  });
+
   test("tail-truncates combined output to 64 KiB", async () => {
     const result = await executeBash(BashInputSchema.parse({ command: "printf '%070000dTAIL' 0" }), { workspace });
     expect(Buffer.byteLength(result.output, "utf8")).toBeLessThanOrEqual(BASH_OUTPUT_CAP_BYTES);

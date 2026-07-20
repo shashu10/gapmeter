@@ -184,6 +184,7 @@ export const readFileTool = defineTool({
   name: "read_file",
   description: "Read up to 16 KiB from a UTF-8 file inside the workspace.",
   sideEffect: "none",
+  progressRole: "none",
   inputSchema: ReadFileInputSchema,
   execute: executeReadFile,
 });
@@ -192,6 +193,7 @@ export const writeFileTool = defineTool({
   name: "write_file",
   description: "Write complete UTF-8 contents to a file inside the workspace.",
   sideEffect: "workspace",
+  progressRole: "direct_workspace_write",
   inputSchema: WriteFileInputSchema,
   execute: executeWriteFile,
 });
@@ -200,6 +202,7 @@ export const editFileTool = defineTool({
   name: "edit_file",
   description: "Replace one unique exact text match in a workspace file.",
   sideEffect: "workspace",
+  progressRole: "direct_workspace_write",
   inputSchema: EditFileInputSchema,
   execute: executeEditFile,
 });

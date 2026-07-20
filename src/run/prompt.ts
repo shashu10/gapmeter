@@ -10,6 +10,10 @@ export const LOCAL_RUN_GUIDANCE = [
   "Work autonomously on the requested task inside the selected workspace.",
   "Inspect existing files before changing them and use only the offered tools.",
   "Prefer a small dependency-free implementation when it satisfies the task.",
+  "Prioritize the required deliverables early and leave time to inspect and validate the final result.",
+  "Keep scratch files inside the workspace and invoke installed programs by name through PATH instead of probing absolute system paths.",
+  "Exercise task-stated boundary cases, including start, end, empty, minimum, and maximum cases when relevant.",
+  "If a command is unavailable, choose another installed tool or continue by reasoning instead of repeating equivalent failed probes.",
   "Do not claim completion until you have inspected or tested the result.",
   "Shell network access is unavailable unless the operator explicitly enables it.",
 ] as const;

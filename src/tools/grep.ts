@@ -227,6 +227,7 @@ export const grepTool = defineTool({
   name: "grep",
   description: "Search workspace text with ripgrep or a deterministic JavaScript fallback.",
   sideEffect: "none",
+  progressRole: "none",
   inputSchema: GrepInputSchema,
   execute: executeGrep,
 });
