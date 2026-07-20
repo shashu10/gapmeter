@@ -68,6 +68,12 @@ const RUN_COST_LIMIT_STOP_REASON = "budget_exceeded";
 export const WORKSPACE_PROGRESS_REQUIRED_STOP_REASON = "workspace_progress_required";
 export const WORKSPACE_PROGRESS_REQUIRED_FEEDBACK =
   "Harness rejected completion because no persistent workspace change exists. Create or update the requested deliverable in the workspace before finishing.";
+export const RESPONSE_ONLY_TOOL_CALL_STOP_REASON = "response_only_tool_call";
+export const RESPONSE_ONLY_TOOL_CALL_REASON =
+  "Model returned or signaled a tool call during the reserved response-only turn; no tools were executed";
+export const FINAL_RESPONSE_RESERVED_STOP_REASON = "final_response_reserved";
+export const FINAL_RESPONSE_RESERVED_FEEDBACK =
+  "Harness reserved a separate response-only completion turn. Give the concise final result now; tools will be disabled.";
 
 /** Internal replay-safe marker for an engine request that ended by cancellation. */
 export class AgentAbortError extends Error {
@@ -357,6 +363,15 @@ async function reconstructAgentState(
         } else if (payload.stopReason === WORKSPACE_PROGRESS_REQUIRED_STOP_REASON) {
           messages.push({ role: "user", content: WORKSPACE_PROGRESS_REQUIRED_FEEDBACK });
           terminal = undefined;
+        } else if (payload.stopReason === FINAL_RESPONSE_RESERVED_STOP_REASON) {
+          messages.push({ role: "user", content: FINAL_RESPONSE_RESERVED_FEEDBACK });
+          terminal = undefined;
+        } else if (payload.stopReason === RESPONSE_ONLY_TOOL_CALL_STOP_REASON) {
+          terminal = {
+            status: "aborted",
+            turns: payload.turn,
+            reason: RESPONSE_ONLY_TOOL_CALL_REASON,
+          };
         } else if (responseSeen && payload.toolCalls === 0) {
           terminal = {
             status: responseStopReason === "max_tokens" ? "aborted" : "completed",
@@ -608,6 +623,19 @@ export class AgentRunner {
                   remainingUsd: maxUsd === undefined ? null : Math.max(0, maxUsd - runUsd),
                   requestMaxTokens: requestParams.maxTokens ?? null,
                   toolChoice: requestParams.toolChoice ?? "auto",
+                  ...(orchestration.toolMode === undefined ? {} : { toolMode: orchestration.toolMode }),
+                  ...(orchestration.validationTurnsRemaining === undefined
+                    ? {}
+                    : { validationTurnsRemaining: orchestration.validationTurnsRemaining }),
+                  ...(orchestration.finalResponseReserved === undefined
+                    ? {}
+                    : { finalResponseReserved: orchestration.finalResponseReserved }),
+                  ...(orchestration.deferTextCompletionToFinalResponse === undefined
+                    ? {}
+                    : {
+                        deferTextCompletionToFinalResponse:
+                          orchestration.deferTextCompletionToFinalResponse,
+                      }),
                 },
               }),
         },
@@ -669,6 +697,31 @@ export class AgentRunner {
         await session.end("aborted", reason);
         return { runId: session.id, status: "aborted", turns: turn };
       }
+      const responseSignalsToolCall = response.stopReason === "tool_calls"
+        || response.stopReason === "tool_use"
+        || response.stopReason === "function_call";
+      if (orchestration?.toolMode === "none" && (calls.length > 0 || responseSignalsToolCall)) {
+        await this.#endTurn(
+          turn,
+          RESPONSE_ONLY_TOOL_CALL_STOP_REASON,
+          0,
+          turnUsd,
+          runUsd,
+          {
+            workspaceChanged: false,
+            workspaceDiffersFromBaseline,
+            consecutiveNoProgressTurns,
+            finalizationInterventions,
+          },
+        );
+        await session.end("aborted", RESPONSE_ONLY_TOOL_CALL_REASON);
+        return {
+          runId: session.id,
+          status: "aborted",
+          turns: turn,
+          ...(response.text === undefined ? {} : { text: response.text }),
+        };
+      }
       if (calls.length === 0) {
         if (response.stopReason === "max_tokens") {
           await this.#endTurn(
@@ -695,6 +748,27 @@ export class AgentRunner {
             turnUsd,
             runUsd,
             { workspaceChanged: false, workspaceDiffersFromBaseline, consecutiveNoProgressTurns, finalizationInterventions },
+          );
+          continue;
+        }
+        if (orchestration?.deferTextCompletionToFinalResponse === true) {
+          consecutiveNoProgressTurns += Math.max(
+            1,
+            (orchestration.validationTurnsRemaining ?? 0) + 1,
+          );
+          messages.push({ role: "user", content: FINAL_RESPONSE_RESERVED_FEEDBACK });
+          await this.#endTurn(
+            turn,
+            FINAL_RESPONSE_RESERVED_STOP_REASON,
+            0,
+            turnUsd,
+            runUsd,
+            {
+              workspaceChanged: false,
+              workspaceDiffersFromBaseline,
+              consecutiveNoProgressTurns,
+              finalizationInterventions,
+            },
           );
           continue;
         }

@@ -221,6 +221,8 @@ export function resolvedWorkspaceProgressConfig(): WorkspaceProgressConfig {
     maxFinalizationInterventions: 3,
     draftMaxTokens: 2_048,
     finalizeMaxTokens: 1_024,
+    validationTurnsAfterMutation: 1,
+    finalResponseMaxTokens: 512,
   };
 }
 

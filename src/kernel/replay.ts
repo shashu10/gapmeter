@@ -5,6 +5,7 @@ import {
   type AgentContextConfig,
 } from "./context-assembly.ts";
 import {
+  LEGACY_WORKSPACE_PROGRESS_STRATEGY,
   WORKSPACE_PROGRESS_STRATEGY,
   type WorkspaceProgressConfig,
 } from "../policies/orchestration.ts";
@@ -220,7 +221,10 @@ function recordedOrchestrationConfig(
   resolvedConfig: Record<string, unknown>,
 ): WorkspaceProgressConfig | undefined {
   const value = recordValue(resolvedConfig.orchestration);
-  return value?.strategy === WORKSPACE_PROGRESS_STRATEGY
+  return (
+    value?.strategy === WORKSPACE_PROGRESS_STRATEGY
+    || value?.strategy === LEGACY_WORKSPACE_PROGRESS_STRATEGY
+  )
     ? value as unknown as WorkspaceProgressConfig
     : undefined;
 }

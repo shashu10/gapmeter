@@ -4,12 +4,26 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
 import type { ChatRequest, ChatResponse, Engine } from "../src/engines/types.ts";
-import { AgentRunner, WORKSPACE_PROGRESS_REQUIRED_STOP_REASON } from "../src/kernel/agent.ts";
+import {
+  AgentRunner,
+  FINAL_RESPONSE_RESERVED_STOP_REASON,
+  RESPONSE_ONLY_TOOL_CALL_REASON,
+  RESPONSE_ONLY_TOOL_CALL_STOP_REASON,
+  WORKSPACE_PROGRESS_REQUIRED_STOP_REASON,
+} from "../src/kernel/agent.ts";
 import { ATOMIC_TOOL_EXCHANGE_STRATEGY } from "../src/kernel/context-assembly.ts";
 import type { EventPayload, KernelEvent } from "../src/kernel/events.ts";
+import { replayDeterministically } from "../src/kernel/replay.ts";
 import { RunSession } from "../src/kernel/run.ts";
-import { readTraceFile } from "../src/kernel/trace.ts";
-import { WORKSPACE_PROGRESS_STRATEGY } from "../src/policies/orchestration.ts";
+import { readTraceFile, semanticEvent } from "../src/kernel/trace.ts";
+import {
+  LEGACY_WORKSPACE_PROGRESS_STRATEGY,
+  WORKSPACE_PROGRESS_STRATEGY,
+  WorkspaceProgressOrchestrationPolicy,
+  type OrchestrationPolicyContext,
+  type WorkspaceProgressConfig,
+} from "../src/policies/orchestration.ts";
+import { EMPTY_TRACE_READER } from "../src/policies/types.ts";
 import { defineTool } from "../src/tools/types.ts";
 
 const temporaryDirectories: string[] = [];
@@ -32,8 +46,215 @@ function turnEnds(events: readonly KernelEvent[]): EventPayload<"turn.end">[] {
     .map((event) => event.payload);
 }
 
+function v2Config(overrides: Partial<WorkspaceProgressConfig> = {}): WorkspaceProgressConfig {
+  return {
+    strategy: WORKSPACE_PROGRESS_STRATEGY,
+    completionRequiresWorkspaceChange: true,
+    draftAfterNoProgressTurns: 2,
+    draftAtUsdPct: 1,
+    finalizeAtUsdPct: 1,
+    reserveTurns: 0,
+    maxFinalizationInterventions: 3,
+    draftMaxTokens: 256,
+    finalizeMaxTokens: 128,
+    validationTurnsAfterMutation: 1,
+    finalResponseMaxTokens: 64,
+    ...overrides,
+  };
+}
+
+function policyContext(overrides: Partial<OrchestrationPolicyContext> = {}): OrchestrationPolicyContext {
+  return {
+    turn: 2,
+    maxTurns: 8,
+    runUsd: 0,
+    maxUsd: 1,
+    consecutiveNoProgressTurns: 0,
+    finalizationInterventions: 0,
+    workspaceDiffersFromBaseline: true,
+    baseMaxTokens: 1_000,
+    tools: [
+      { name: "inspect", progressRole: "none" },
+      { name: "write_file", progressRole: "direct_workspace_write" },
+    ],
+    ...overrides,
+  };
+}
+
+describe("workspace-progress orchestration policy", () => {
+  test("requires the v2 validation and final-response bounds while accepting legacy config", () => {
+    expect(() => new WorkspaceProgressOrchestrationPolicy({
+      ...v2Config(),
+      validationTurnsAfterMutation: undefined,
+    })).toThrow("validationTurnsAfterMutation must be a non-negative integer for v2");
+    expect(() => new WorkspaceProgressOrchestrationPolicy({
+      ...v2Config(),
+      validationTurnsAfterMutation: -1,
+    })).toThrow("validationTurnsAfterMutation must be a non-negative integer for v2");
+    expect(() => new WorkspaceProgressOrchestrationPolicy({
+      ...v2Config(),
+      finalResponseMaxTokens: 0,
+    })).toThrow("finalResponseMaxTokens must be a positive integer for v2");
+
+    expect(() => new WorkspaceProgressOrchestrationPolicy({
+      strategy: LEGACY_WORKSPACE_PROGRESS_STRATEGY,
+      completionRequiresWorkspaceChange: true,
+      draftAfterNoProgressTurns: 2,
+      draftAtUsdPct: 1,
+      finalizeAtUsdPct: 1,
+      reserveTurns: 0,
+      maxFinalizationInterventions: 3,
+      draftMaxTokens: 256,
+      finalizeMaxTokens: 128,
+    })).not.toThrow();
+  });
+
+  test("moves a changed tree through validate, finalize, and a tool-free final response", () => {
+    const policy = new WorkspaceProgressOrchestrationPolicy(v2Config());
+
+    const validate = policy.decide(policyContext({ consecutiveNoProgressTurns: 0 }), EMPTY_TRACE_READER);
+    expect(validate).toMatchObject({
+      action: "continue",
+      phase: "validate",
+      reason: "post_mutation_validation",
+      requestMaxTokens: 128,
+      toolMode: "auto",
+      validationTurnsRemaining: 1,
+      finalResponseReserved: false,
+      deferTextCompletionToFinalResponse: true,
+      rejectTextCompletion: false,
+      countsAsFinalizationIntervention: false,
+    });
+    expect(validate.offeredToolNames).toBeUndefined();
+    expect(validate.toolChoice).toBeUndefined();
+
+    const finalize = policy.decide(policyContext({ consecutiveNoProgressTurns: 1 }), EMPTY_TRACE_READER);
+    expect(finalize).toMatchObject({
+      action: "continue",
+      phase: "finalize",
+      reason: "validation_complete",
+      requestMaxTokens: 128,
+      toolMode: "auto",
+      validationTurnsRemaining: 0,
+      finalResponseReserved: false,
+      deferTextCompletionToFinalResponse: true,
+      rejectTextCompletion: false,
+      countsAsFinalizationIntervention: false,
+    });
+
+    const finalResponse = policy.decide(
+      policyContext({ consecutiveNoProgressTurns: 2 }),
+      EMPTY_TRACE_READER,
+    );
+    expect(finalResponse).toMatchObject({
+      action: "continue",
+      phase: "final_response",
+      reason: "final_response_reserve",
+      requestMaxTokens: 64,
+      offeredToolNames: [],
+      toolChoice: "none",
+      toolMode: "none",
+      validationTurnsRemaining: 0,
+      finalResponseReserved: true,
+      deferTextCompletionToFinalResponse: false,
+      rejectTextCompletion: false,
+      countsAsFinalizationIntervention: false,
+    });
+  });
+
+  test("reserves the literal last turn for the final response after a workspace mutation", () => {
+    const decision = new WorkspaceProgressOrchestrationPolicy(v2Config()).decide(
+      policyContext({ turn: 8, maxTurns: 8, consecutiveNoProgressTurns: 0 }),
+      EMPTY_TRACE_READER,
+    );
+
+    expect(decision).toMatchObject({
+      phase: "final_response",
+      reason: "final_response_reserve",
+      offeredToolNames: [],
+      toolChoice: "none",
+      toolMode: "none",
+      validationTurnsRemaining: 1,
+      finalResponseReserved: true,
+    });
+  });
+
+  test("preserves post-mutation validation inside ordinary turn and budget reserves", () => {
+    const decision = new WorkspaceProgressOrchestrationPolicy(v2Config({
+      draftAtUsdPct: 0.25,
+      finalizeAtUsdPct: 0.5,
+      reserveTurns: 8,
+    })).decide(
+      policyContext({ runUsd: 1, maxUsd: 1, consecutiveNoProgressTurns: 0 }),
+      EMPTY_TRACE_READER,
+    );
+
+    expect(decision).toMatchObject({
+      phase: "validate",
+      reason: "post_mutation_validation",
+      validationTurnsRemaining: 1,
+      finalResponseReserved: false,
+    });
+  });
+
+  test("forces a direct workspace write on the last turn when no artifact exists", () => {
+    const decision = new WorkspaceProgressOrchestrationPolicy(v2Config()).decide(
+      policyContext({
+        turn: 8,
+        maxTurns: 8,
+        consecutiveNoProgressTurns: 0,
+        workspaceDiffersFromBaseline: false,
+      }),
+      EMPTY_TRACE_READER,
+    );
+
+    expect(decision).toMatchObject({
+      phase: "finalize",
+      reason: "turn_reserve",
+      requestMaxTokens: 128,
+      offeredToolNames: ["write_file"],
+      toolChoice: { name: "write_file" },
+      toolMode: "direct_write_required",
+      finalResponseReserved: false,
+      rejectTextCompletion: true,
+      countsAsFinalizationIntervention: true,
+    });
+  });
+
+  test("preserves the exact legacy no-progress decision shape and control", () => {
+    const policy = new WorkspaceProgressOrchestrationPolicy({
+      strategy: LEGACY_WORKSPACE_PROGRESS_STRATEGY,
+      completionRequiresWorkspaceChange: true,
+      draftAfterNoProgressTurns: 2,
+      draftAtUsdPct: 1,
+      finalizeAtUsdPct: 1,
+      reserveTurns: 0,
+      maxFinalizationInterventions: 3,
+      draftMaxTokens: 256,
+      finalizeMaxTokens: 128,
+    });
+
+    expect(policy.decide(policyContext({
+      turn: 3,
+      maxTurns: 6,
+      consecutiveNoProgressTurns: 2,
+      workspaceDiffersFromBaseline: false,
+    }), EMPTY_TRACE_READER)).toEqual({
+      action: "continue",
+      phase: "draft_required",
+      reason: "no_progress",
+      control: "Turn 3 of 6; 4 request(s) remain including this one. Spend recorded: $0.000000 of $1.00. Persistent workspace change from the run baseline: no.\nFINALIZATION REQUIRED: stop scratch-only investigation and create or update the smallest viable requested deliverable in the workspace now. Use the forced write tool for the actual deliverable, not a disposable test file; validation can follow after a persistent draft exists.",
+      requestMaxTokens: 256,
+      offeredToolNames: ["write_file"],
+      toolChoice: { name: "write_file" },
+      rejectTextCompletion: true,
+      countsAsFinalizationIntervention: true,
+    });
+  });
+});
+
 describe("workspace-progress orchestration", () => {
-  test("rejects premature completion twice, forces write_file, then accepts completion after the write", async () => {
+  test("forces a draft, then routes validation text through a tool-free completion turn", async () => {
     const dataDirectory = await temporaryDirectory("gapmeter-orchestration-data-");
     const workspace = await temporaryDirectory("gapmeter-orchestration-workspace-");
     const requests: ChatRequest[] = [];
@@ -128,15 +349,17 @@ describe("workspace-progress orchestration", () => {
         maxFinalizationInterventions: 3,
         draftMaxTokens: 256,
         finalizeMaxTokens: 128,
+        validationTurnsAfterMutation: 1,
+        finalResponseMaxTokens: 64,
       },
     }).run();
 
     expect(run).toMatchObject({
       status: "completed",
-      turns: 4,
+      turns: 5,
       text: "The persistent deliverable is complete.",
     });
-    expect(engineCalls).toBe(4);
+    expect(engineCalls).toBe(5);
     expect(await readFile(join(workspace, "answer.txt"), "utf8")).toBe("persistent draft\n");
 
     expect(requests[0]?.tools.map((tool) => tool.name)).toEqual(["inspect", "write_file"]);
@@ -149,13 +372,36 @@ describe("workspace-progress orchestration", () => {
     expect(JSON.stringify(requests[2]?.messages)).toContain("Premature completion 1");
     expect(JSON.stringify(requests[2]?.messages)).toContain("Premature completion 2");
     expect(JSON.stringify(requests[2]?.messages)).toContain("Harness rejected completion");
+    expect(requests[3]?.params.maxTokens).toBe(128);
     expect(requests[3]?.params.toolChoice).toBeUndefined();
+    expect(requests[4]?.tools).toEqual([]);
+    expect(requests[4]?.params).toMatchObject({ maxTokens: 64, toolChoice: "none" });
 
-    const ends = turnEnds(await readTraceFile(session.writer.path));
+    const events = await readTraceFile(session.writer.path);
+    const modelRequests = events.filter(
+      (event): event is KernelEvent<EventPayload<"model.request">> => event.type === "model.request",
+    );
+    expect(modelRequests.map((event) => event.payload.orchestration?.phase)).toEqual([
+      "work",
+      "work",
+      "draft_required",
+      "validate",
+      "final_response",
+    ]);
+    expect(modelRequests[3]?.payload.orchestration).toMatchObject({
+      reason: "post_mutation_validation",
+      toolMode: "auto",
+      validationTurnsRemaining: 1,
+      finalResponseReserved: false,
+      deferTextCompletionToFinalResponse: true,
+    });
+
+    const ends = turnEnds(events);
     expect(ends.map((event) => event.stopReason)).toEqual([
       WORKSPACE_PROGRESS_REQUIRED_STOP_REASON,
       WORKSPACE_PROGRESS_REQUIRED_STOP_REASON,
       "tool_use",
+      FINAL_RESPONSE_RESERVED_STOP_REASON,
       "end_turn",
     ]);
     expect(ends[0]).toMatchObject({
@@ -170,6 +416,396 @@ describe("workspace-progress orchestration", () => {
       workspaceChanged: true,
       workspaceDiffersFromBaseline: true,
       consecutiveNoProgressTurns: 0,
+    });
+  });
+
+  test("deterministically replays correction, validation, finalization, and tool-free response", async () => {
+    const dataDirectory = await temporaryDirectory("gapmeter-orchestration-v2-data-");
+    const replayDataDirectory = await temporaryDirectory("gapmeter-orchestration-v2-replay-");
+    const workspace = await temporaryDirectory("gapmeter-orchestration-v2-workspace-");
+    const requests: ChatRequest[] = [];
+    let engineCalls = 0;
+    let liveToolCalls = 0;
+    const engine: Engine = {
+      id: "orchestration-v2-script",
+      model: "orchestration-v2-script-1",
+      async chat(request): Promise<ChatResponse> {
+        requests.push(structuredClone(request));
+        engineCalls += 1;
+        if (engineCalls === 1 || engineCalls === 3) {
+          return {
+            toolCalls: [{
+              name: "write_file",
+              argsJson: JSON.stringify({
+                path: "answer.txt",
+                content: engineCalls === 1 ? "draft\n" : "corrected\n",
+              }),
+              callId: `write-${engineCalls}`,
+            }],
+            usage: { inputTokens: 10, outputTokens: 3 },
+            stopReason: "tool_use",
+            raw: { turn: engineCalls },
+          };
+        }
+        if (engineCalls <= 5) {
+          return {
+            toolCalls: [{ name: "inspect", argsJson: "{}", callId: `inspect-${engineCalls}` }],
+            usage: { inputTokens: 10, outputTokens: 2 },
+            stopReason: "tool_use",
+            raw: { turn: engineCalls },
+          };
+        }
+        return {
+          text: "Created and validated answer.txt.",
+          usage: { inputTokens: 10, outputTokens: 4 },
+          stopReason: "end_turn",
+          raw: { turn: engineCalls },
+        };
+      },
+    };
+
+    const inspectTool = defineTool({
+      name: "inspect",
+      description: "Inspect without changing the workspace.",
+      sideEffect: "none",
+      progressRole: "none",
+      inputSchema: z.object({}).strict(),
+      execute: async () => {
+        liveToolCalls += 1;
+        return { output: "inspected" };
+      },
+    });
+    const writeTool = defineTool({
+      name: "write_file",
+      description: "Write a persistent workspace file.",
+      sideEffect: "workspace",
+      progressRole: "direct_workspace_write",
+      inputSchema: z.object({ path: z.string(), content: z.string() }).strict(),
+      execute: async (input, context) => {
+        liveToolCalls += 1;
+        await writeFile(join(context.workspace, input.path), input.content, "utf8");
+        return { output: `Wrote ${input.path}` };
+      },
+    });
+    const context = {
+      strategy: ATOMIC_TOOL_EXCHANGE_STRATEGY,
+      budgetTokens: 100_000,
+      preserveRecentTurns: 2,
+      staleToolResultTurns: 1,
+      charsPerToken: 3.6,
+    } as const;
+    const orchestration = v2Config();
+    const session = await RunSession.create({
+      dataDirectory,
+      instruction: "Create and validate answer.txt.",
+      engine: engine.id,
+      model: engine.model,
+      workspace,
+      resolvedConfig: {
+        params: { maxTokens: 1_000 },
+        limits: { maxTurns: 8 },
+        context,
+        orchestration,
+      },
+    });
+
+    const run = await new AgentRunner({
+      session,
+      engine,
+      tools: [inspectTool, writeTool],
+      workspace,
+      system: "Create and validate the requested workspace deliverable.",
+      instruction: "Create and validate answer.txt.",
+      params: { maxTokens: 1_000 },
+      maxTurns: 8,
+      context,
+      orchestration,
+    }).run();
+
+    expect(run).toMatchObject({
+      status: "completed",
+      turns: 6,
+      text: "Created and validated answer.txt.",
+    });
+    expect(engineCalls).toBe(6);
+    expect(liveToolCalls).toBe(5);
+    expect(await readFile(join(workspace, "answer.txt"), "utf8")).toBe("corrected\n");
+    expect(requests.map((request) => request.tools.map((tool) => tool.name))).toEqual([
+      ["inspect", "write_file"],
+      ["inspect", "write_file"],
+      ["inspect", "write_file"],
+      ["inspect", "write_file"],
+      ["inspect", "write_file"],
+      [],
+    ]);
+    expect(requests[5]?.params).toMatchObject({ maxTokens: 64, toolChoice: "none" });
+
+    const events = await readTraceFile(session.writer.path);
+    const modelRequests = events.filter(
+      (event): event is KernelEvent<EventPayload<"model.request">> => event.type === "model.request",
+    );
+    expect(modelRequests.map((event) => event.payload.orchestration?.phase)).toEqual([
+      "work",
+      "validate",
+      "finalize",
+      "validate",
+      "finalize",
+      "final_response",
+    ]);
+    expect(modelRequests[5]?.payload.orchestration).toMatchObject({
+      reason: "final_response_reserve",
+      toolMode: "none",
+      validationTurnsRemaining: 0,
+      finalResponseReserved: true,
+      toolChoice: "none",
+      requestMaxTokens: 64,
+    });
+    expect(turnEnds(events).map((event) => event.consecutiveNoProgressTurns)).toEqual([
+      0,
+      1,
+      0,
+      1,
+      2,
+      2,
+    ]);
+
+    const replay = await replayDeterministically({
+      sourceTracePath: session.writer.path,
+      targetDataDirectory: replayDataDirectory,
+      tools: [inspectTool, writeTool],
+    });
+    expect(replay.run).toMatchObject({
+      status: "completed",
+      turns: 6,
+      text: "Created and validated answer.txt.",
+    });
+    expect(engineCalls).toBe(6);
+    expect(liveToolCalls).toBe(5);
+    expect((await readTraceFile(replay.tracePath)).map(semanticEvent)).toEqual(events.map(semanticEvent));
+  });
+
+  test("rejects and replays a provider tool call during the response-only turn without executing it", async () => {
+    const dataDirectory = await temporaryDirectory("gapmeter-response-only-data-");
+    const replayDataDirectory = await temporaryDirectory("gapmeter-response-only-replay-");
+    const workspace = await temporaryDirectory("gapmeter-response-only-workspace-");
+    const requests: ChatRequest[] = [];
+    let engineCalls = 0;
+    let liveToolCalls = 0;
+    const engine: Engine = {
+      id: "response-only-tool-script",
+      model: "response-only-tool-script-1",
+      async chat(request): Promise<ChatResponse> {
+        requests.push(structuredClone(request));
+        engineCalls += 1;
+        if (engineCalls === 1) {
+          return {
+            toolCalls: [{
+              name: "write_file",
+              argsJson: '{"path":"answer.txt","content":"draft\\n"}',
+              callId: "initial-write",
+            }],
+            usage: { inputTokens: 10, outputTokens: 3 },
+            stopReason: "tool_use",
+            raw: { turn: engineCalls },
+          };
+        }
+        if (engineCalls <= 3) {
+          return {
+            toolCalls: [{ name: "inspect", argsJson: "{}", callId: `inspect-${engineCalls}` }],
+            usage: { inputTokens: 10, outputTokens: 2 },
+            stopReason: "tool_use",
+            raw: { turn: engineCalls },
+          };
+        }
+        return {
+          toolCalls: [{
+            name: "write_file",
+            argsJson: '{"path":"answer.txt","content":"must not execute\\n"}',
+            callId: "forbidden-response-only-write",
+          }],
+          usage: { inputTokens: 10, outputTokens: 3 },
+          stopReason: "tool_use",
+          raw: { turn: engineCalls },
+        };
+      },
+    };
+    const inspectTool = defineTool({
+      name: "inspect",
+      description: "Inspect without changing the workspace.",
+      sideEffect: "none",
+      progressRole: "none",
+      inputSchema: z.object({}).strict(),
+      execute: async () => {
+        liveToolCalls += 1;
+        return { output: "inspected" };
+      },
+    });
+    const writeTool = defineTool({
+      name: "write_file",
+      description: "Write a persistent workspace file.",
+      sideEffect: "workspace",
+      progressRole: "direct_workspace_write",
+      inputSchema: z.object({ path: z.string(), content: z.string() }).strict(),
+      execute: async (input, context) => {
+        liveToolCalls += 1;
+        await writeFile(join(context.workspace, input.path), input.content, "utf8");
+        return { output: `Wrote ${input.path}` };
+      },
+    });
+    const context = {
+      strategy: ATOMIC_TOOL_EXCHANGE_STRATEGY,
+      budgetTokens: 100_000,
+      preserveRecentTurns: 2,
+      staleToolResultTurns: 1,
+      charsPerToken: 3.6,
+    } as const;
+    const orchestration = v2Config();
+    const session = await RunSession.create({
+      dataDirectory,
+      instruction: "Create and validate answer.txt.",
+      engine: engine.id,
+      model: engine.model,
+      workspace,
+      resolvedConfig: {
+        params: { maxTokens: 1_000 },
+        limits: { maxTurns: 8 },
+        context,
+        orchestration,
+      },
+    });
+
+    const run = await new AgentRunner({
+      session,
+      engine,
+      tools: [inspectTool, writeTool],
+      workspace,
+      system: "Create and validate the requested workspace deliverable.",
+      instruction: "Create and validate answer.txt.",
+      params: { maxTokens: 1_000 },
+      maxTurns: 8,
+      context,
+      orchestration,
+    }).run();
+
+    expect(run).toMatchObject({ status: "aborted", turns: 4 });
+    expect(engineCalls).toBe(4);
+    expect(liveToolCalls).toBe(3);
+    expect(await readFile(join(workspace, "answer.txt"), "utf8")).toBe("draft\n");
+    expect(requests[3]?.tools).toEqual([]);
+    expect(requests[3]?.params).toMatchObject({ maxTokens: 64, toolChoice: "none" });
+
+    const events = await readTraceFile(session.writer.path);
+    const modelRequests = events.filter(
+      (event): event is KernelEvent<EventPayload<"model.request">> => event.type === "model.request",
+    );
+    expect(modelRequests.map((event) => event.payload.orchestration?.phase)).toEqual([
+      "work",
+      "validate",
+      "finalize",
+      "final_response",
+    ]);
+    expect(events.filter((event) => event.type === "tool.call")).toHaveLength(3);
+    expect(turnEnds(events).at(-1)?.stopReason).toBe(RESPONSE_ONLY_TOOL_CALL_STOP_REASON);
+    const runEnds = events.filter(
+      (event): event is KernelEvent<EventPayload<"run.end">> => event.type === "run.end",
+    );
+    expect(runEnds.at(-1)?.payload).toEqual({
+      status: "aborted",
+      reason: RESPONSE_ONLY_TOOL_CALL_REASON,
+    });
+
+    const replay = await replayDeterministically({
+      sourceTracePath: session.writer.path,
+      targetDataDirectory: replayDataDirectory,
+      tools: [inspectTool, writeTool],
+    });
+    expect(replay.run).toMatchObject({ status: "aborted", turns: 4 });
+    expect(engineCalls).toBe(4);
+    expect(liveToolCalls).toBe(3);
+    expect((await readTraceFile(replay.tracePath)).map(semanticEvent)).toEqual(events.map(semanticEvent));
+  });
+
+  test("rejects a response-only tool stop even when the provider parsed no calls", async () => {
+    const dataDirectory = await temporaryDirectory("gapmeter-response-signal-data-");
+    const workspace = await temporaryDirectory("gapmeter-response-signal-workspace-");
+    const requests: ChatRequest[] = [];
+    let engineCalls = 0;
+    let liveToolCalls = 0;
+    const engine: Engine = {
+      id: "response-only-signal-script",
+      model: "response-only-signal-script-1",
+      async chat(request): Promise<ChatResponse> {
+        requests.push(structuredClone(request));
+        engineCalls += 1;
+        if (engineCalls === 1) {
+          return {
+            toolCalls: [{
+              name: "write_file",
+              argsJson: '{"path":"answer.txt","content":"draft\\n"}',
+              callId: "initial-write",
+            }],
+            usage: { inputTokens: 10, outputTokens: 3 },
+            stopReason: "tool_calls",
+            raw: { turn: engineCalls },
+          };
+        }
+        return {
+          text: "Malformed provider tool response.",
+          toolCalls: [],
+          usage: { inputTokens: 10, outputTokens: 3 },
+          stopReason: "tool_calls",
+          raw: { turn: engineCalls },
+        };
+      },
+    };
+    const writeTool = defineTool({
+      name: "write_file",
+      description: "Write a persistent workspace file.",
+      sideEffect: "workspace",
+      progressRole: "direct_workspace_write",
+      inputSchema: z.object({ path: z.string(), content: z.string() }).strict(),
+      execute: async (input, context) => {
+        liveToolCalls += 1;
+        await writeFile(join(context.workspace, input.path), input.content, "utf8");
+        return { output: `Wrote ${input.path}` };
+      },
+    });
+    const session = await RunSession.create({
+      dataDirectory,
+      instruction: "Create answer.txt.",
+      engine: engine.id,
+      model: engine.model,
+      workspace,
+    });
+
+    const run = await new AgentRunner({
+      session,
+      engine,
+      tools: [writeTool],
+      workspace,
+      system: "Create the requested workspace deliverable.",
+      instruction: "Create answer.txt.",
+      params: { maxTokens: 1_000 },
+      maxTurns: 2,
+      orchestration: v2Config(),
+    }).run();
+
+    expect(run).toMatchObject({ status: "aborted", turns: 2 });
+    expect(engineCalls).toBe(2);
+    expect(liveToolCalls).toBe(1);
+    expect(await readFile(join(workspace, "answer.txt"), "utf8")).toBe("draft\n");
+    expect(requests[1]?.tools).toEqual([]);
+    expect(requests[1]?.params).toMatchObject({ maxTokens: 64, toolChoice: "none" });
+
+    const events = await readTraceFile(session.writer.path);
+    expect(events.filter((event) => event.type === "tool.call")).toHaveLength(1);
+    expect(turnEnds(events).at(-1)?.stopReason).toBe(RESPONSE_ONLY_TOOL_CALL_STOP_REASON);
+    const runEnds = events.filter(
+      (event): event is KernelEvent<EventPayload<"run.end">> => event.type === "run.end",
+    );
+    expect(runEnds.at(-1)?.payload).toEqual({
+      status: "aborted",
+      reason: RESPONSE_ONLY_TOOL_CALL_REASON,
     });
   });
 });

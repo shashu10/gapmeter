@@ -11,7 +11,10 @@ import type {
   EngineProfile,
 } from "../../src/engines/types.ts";
 import { EngineConfigurationError } from "../../src/engines/errors.ts";
-import { OUTPUT_LIMIT_REASON } from "../../src/kernel/agent.ts";
+import {
+  FINAL_RESPONSE_RESERVED_STOP_REASON,
+  OUTPUT_LIMIT_REASON,
+} from "../../src/kernel/agent.ts";
 import type { CheckpointProvider } from "../../src/kernel/checkpoint.ts";
 import type { EventPayload, KernelEvent } from "../../src/kernel/events.ts";
 import { replayDeterministically } from "../../src/kernel/replay.ts";
@@ -222,6 +225,12 @@ describe("executeLocalRun", () => {
               stopReason: "end_turn",
               raw: { fixtureTurn: 2 },
             },
+            {
+              text: "Built the tiny snake page.",
+              usage: { inputTokens: 20, outputTokens: 5 },
+              stopReason: "end_turn",
+              raw: { fixtureTurn: 3 },
+            },
           ]);
           return engine;
         },
@@ -230,7 +239,7 @@ describe("executeLocalRun", () => {
 
     expect(summary).toMatchObject({
       status: "completed",
-      turns: 2,
+      turns: 3,
       text: "Built the tiny snake page.",
       engine: "fixture",
       model: "fixture-model",
@@ -238,21 +247,21 @@ describe("executeLocalRun", () => {
       workspaceInitialized: false,
       dataDirectory: await realpath(dataDirectory),
       toolCalls: 1,
-      inputTokens: 150,
-      outputTokens: 30,
+      inputTokens: 170,
+      outputTokens: 35,
       cacheReadTokens: 0,
     });
-    expect(summary.costUsd).toBeCloseTo(0.00021, 10);
+    expect(summary.costUsd).toBeCloseTo(0.00024, 10);
     expect(await readFile(join(workspace, "index.html"), "utf8")).toBe("<h1>Snake</h1>\n");
-    expect(engine?.requests).toHaveLength(2);
+    expect(engine?.requests).toHaveLength(3);
     expect(engine?.requests[0]?.params).toEqual({ maxTokens: 256, temperature: 0 });
     expect(engine?.requests[0]?.tools.map((tool) => tool.name)).toEqual(["write_file"]);
 
     const events = await readTraceFile(summary.tracePath);
     expect(runEnd(events)).toEqual({ status: "completed" });
-    expect(events.filter((event) => event.type === "run.checkpoint")).toHaveLength(5);
-    expect(events.filter((event) => event.type === "context.assembled")).toHaveLength(2);
-    expect(events.filter((event) => event.type === "budget.tick")).toHaveLength(2);
+    expect(events.filter((event) => event.type === "run.checkpoint")).toHaveLength(6);
+    expect(events.filter((event) => event.type === "context.assembled")).toHaveLength(3);
+    expect(events.filter((event) => event.type === "budget.tick")).toHaveLength(3);
     expect(events.map((event) => event.type)).toEqual([
       "run.start",
       "run.checkpoint",
@@ -264,6 +273,13 @@ describe("executeLocalRun", () => {
       "tool.call",
       "tool.result",
       "run.checkpoint",
+      "turn.end",
+      "run.checkpoint",
+      "budget.tick",
+      "turn.start",
+      "context.assembled",
+      "model.request",
+      "model.response",
       "turn.end",
       "run.checkpoint",
       "budget.tick",
@@ -295,7 +311,7 @@ describe("executeLocalRun", () => {
         charsPerToken: 3.6,
       },
       orchestration: {
-        strategy: "git_tree_finalization_v1",
+        strategy: "git_tree_validation_finalization_v2",
         completionRequiresWorkspaceChange: true,
         draftAfterNoProgressTurns: 2,
         draftAtUsdPct: 0.25,
@@ -304,6 +320,8 @@ describe("executeLocalRun", () => {
         maxFinalizationInterventions: 3,
         draftMaxTokens: 2048,
         finalizeMaxTokens: 1024,
+        validationTurnsAfterMutation: 1,
+        finalResponseMaxTokens: 512,
       },
     });
     for (const event of events) {
@@ -320,8 +338,8 @@ describe("executeLocalRun", () => {
       targetDataDirectory: replayDataDirectory,
       tools: [writeFileTool],
     });
-    expect(replay.run).toMatchObject({ status: "completed", turns: 2, text: "Built the tiny snake page." });
-    expect(engine?.requests).toHaveLength(2);
+    expect(replay.run).toMatchObject({ status: "completed", turns: 3, text: "Built the tiny snake page." });
+    expect(engine?.requests).toHaveLength(3);
     expect((await readTraceFile(replay.tracePath)).map(semanticEvent)).toEqual(events.map(semanticEvent));
     expect(await readFile(join(workspace, "index.html"), "utf8")).toBe("<h1>Snake</h1>\n");
   });
@@ -390,6 +408,12 @@ describe("executeLocalRun", () => {
               stopReason: "end_turn",
               raw: { fixtureTurn: 4 },
             },
+            {
+              text: "Created and checked the requested deliverable.",
+              usage: { inputTokens: 8, outputTokens: 5 },
+              stopReason: "end_turn",
+              raw: { fixtureTurn: 5 },
+            },
           ]);
           return engine;
         },
@@ -398,13 +422,13 @@ describe("executeLocalRun", () => {
 
     expect(summary).toMatchObject({
       status: "completed",
-      turns: 4,
+      turns: 5,
       text: "Created and checked the requested deliverable.",
       toolCalls: 3,
     });
     expect(probeCalls).toBe(2);
     expect(await readFile(join(workspace, "deliverable.txt"), "utf8")).toBe("durable result\n");
-    expect(engine?.requests).toHaveLength(4);
+    expect(engine?.requests).toHaveLength(5);
     expect(engine?.requests[2]?.tools.map((tool) => tool.name)).toEqual(["write_file"]);
     expect(engine?.requests[2]?.params).toEqual({
       maxTokens: 2048,
@@ -457,11 +481,20 @@ describe("executeLocalRun", () => {
       },
       {
         turn: 4,
+        stopReason: FINAL_RESPONSE_RESERVED_STOP_REASON,
+        toolCalls: 0,
+        workspaceChanged: false,
+        workspaceDiffersFromBaseline: true,
+        consecutiveNoProgressTurns: 2,
+        finalizationInterventions: 0,
+      },
+      {
+        turn: 5,
         stopReason: "end_turn",
         toolCalls: 0,
         workspaceChanged: false,
         workspaceDiffersFromBaseline: true,
-        consecutiveNoProgressTurns: 0,
+        consecutiveNoProgressTurns: 2,
         finalizationInterventions: 0,
       },
     ]);
@@ -473,11 +506,11 @@ describe("executeLocalRun", () => {
     });
     expect(replay.run).toMatchObject({
       status: "completed",
-      turns: 4,
+      turns: 5,
       text: "Created and checked the requested deliverable.",
     });
     expect(probeCalls).toBe(2);
-    expect(engine?.requests).toHaveLength(4);
+    expect(engine?.requests).toHaveLength(5);
     expect((await readTraceFile(replay.tracePath)).map(semanticEvent)).toEqual(events.map(semanticEvent));
   });
 

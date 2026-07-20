@@ -1,9 +1,14 @@
 import type { Policy, TraceReader } from "./types.ts";
 
-export const WORKSPACE_PROGRESS_STRATEGY = "git_tree_finalization_v1" as const;
+export const LEGACY_WORKSPACE_PROGRESS_STRATEGY = "git_tree_finalization_v1" as const;
+export const WORKSPACE_PROGRESS_STRATEGY = "git_tree_validation_finalization_v2" as const;
+
+export type WorkspaceProgressStrategy =
+  | typeof LEGACY_WORKSPACE_PROGRESS_STRATEGY
+  | typeof WORKSPACE_PROGRESS_STRATEGY;
 
 export interface WorkspaceProgressConfig {
-  readonly strategy: typeof WORKSPACE_PROGRESS_STRATEGY;
+  readonly strategy: WorkspaceProgressStrategy;
   readonly completionRequiresWorkspaceChange: boolean;
   readonly draftAfterNoProgressTurns: number;
   readonly draftAtUsdPct: number;
@@ -12,6 +17,10 @@ export interface WorkspaceProgressConfig {
   readonly maxFinalizationInterventions: number;
   readonly draftMaxTokens: number;
   readonly finalizeMaxTokens: number;
+  /** v2 only: bounded validation requests permitted after the latest mutation. */
+  readonly validationTurnsAfterMutation?: number;
+  /** v2 only: output cap for the reserved response-only request. */
+  readonly finalResponseMaxTokens?: number;
 }
 
 export interface ProgressToolDescriptor {
@@ -33,12 +42,27 @@ export interface OrchestrationPolicyContext {
 
 export interface OrchestrationPolicyDecision {
   readonly action: "continue" | "halt";
-  readonly phase: "work" | "draft_required" | "finalize";
-  readonly reason?: "no_progress" | "budget_reserve" | "turn_reserve" | "repeated_no_progress";
+  readonly phase: "work" | "draft_required" | "validate" | "finalize" | "final_response";
+  readonly reason?:
+    | "no_progress"
+    | "budget_reserve"
+    | "turn_reserve"
+    | "repeated_no_progress"
+    | "post_mutation_validation"
+    | "validation_complete"
+    | "final_response_reserve";
   readonly control: string;
   readonly requestMaxTokens?: number;
   readonly offeredToolNames?: readonly string[];
   readonly toolChoice?: "required" | "none" | { readonly name: string };
+  /** Present for v2 decisions; omitted by v1 to preserve legacy replay. */
+  readonly toolMode?: "auto" | "direct_write_required" | "none";
+  /** Present for v2 decisions; validation requests still available after the latest mutation. */
+  readonly validationTurnsRemaining?: number;
+  /** Present for v2 decisions; true exactly when this is the response-only request. */
+  readonly finalResponseReserved?: boolean;
+  /** Present for v2 decisions; routes a tool-free draft response through the reserved completion request. */
+  readonly deferTextCompletionToFinalResponse?: boolean;
   readonly rejectTextCompletion: boolean;
   readonly countsAsFinalizationIntervention: boolean;
   readonly haltReason?: string;
@@ -68,7 +92,10 @@ function assertRatio(name: string, value: number): void {
 }
 
 function validateConfig(config: WorkspaceProgressConfig): void {
-  if (config.strategy !== WORKSPACE_PROGRESS_STRATEGY) {
+  if (
+    config.strategy !== LEGACY_WORKSPACE_PROGRESS_STRATEGY
+    && config.strategy !== WORKSPACE_PROGRESS_STRATEGY
+  ) {
     throw new TypeError(`Unsupported orchestration strategy: ${String(config.strategy)}`);
   }
   for (const [name, value] of [
@@ -88,6 +115,22 @@ function validateConfig(config: WorkspaceProgressConfig): void {
   assertRatio("finalizeAtUsdPct", config.finalizeAtUsdPct);
   if (config.draftAtUsdPct > config.finalizeAtUsdPct) {
     throw new RangeError("draftAtUsdPct must not exceed finalizeAtUsdPct");
+  }
+  if (config.strategy === WORKSPACE_PROGRESS_STRATEGY) {
+    if (
+      typeof config.validationTurnsAfterMutation !== "number"
+      || !Number.isInteger(config.validationTurnsAfterMutation)
+      || config.validationTurnsAfterMutation < 0
+    ) {
+      throw new RangeError("validationTurnsAfterMutation must be a non-negative integer for v2");
+    }
+    if (
+      typeof config.finalResponseMaxTokens !== "number"
+      || !Number.isInteger(config.finalResponseMaxTokens)
+      || config.finalResponseMaxTokens < 1
+    ) {
+      throw new RangeError("finalResponseMaxTokens must be a positive integer for v2");
+    }
   }
 }
 
@@ -111,6 +154,13 @@ export class WorkspaceProgressOrchestrationPolicy implements OrchestrationPolicy
   }
 
   decide(ctx: OrchestrationPolicyContext, _trace: TraceReader): OrchestrationPolicyDecision {
+    if (this.#config.strategy === LEGACY_WORKSPACE_PROGRESS_STRATEGY) {
+      return this.#decideLegacy(ctx);
+    }
+    return this.#decideV2(ctx);
+  }
+
+  #decideLegacy(ctx: OrchestrationPolicyContext): OrchestrationPolicyDecision {
     const remainingTurns = Math.max(0, ctx.maxTurns - ctx.turn + 1);
     const utilization = ctx.maxUsd === undefined || ctx.maxUsd === 0
       ? (ctx.runUsd > 0 ? Number.POSITIVE_INFINITY : 0)
@@ -186,6 +236,142 @@ export class WorkspaceProgressOrchestrationPolicy implements OrchestrationPolicy
       ...(forcedDraft && offered.length > 0 ? { offeredToolNames: offered.map((tool) => tool.name) } : {}),
       ...(toolChoice === undefined ? {} : { toolChoice }),
       rejectTextCompletion: this.#config.completionRequiresWorkspaceChange && !ctx.workspaceDiffersFromBaseline,
+      countsAsFinalizationIntervention: forcedDraft,
+    };
+  }
+
+  #decideV2(ctx: OrchestrationPolicyContext): OrchestrationPolicyDecision {
+    const validationAllowance = this.#config.validationTurnsAfterMutation!;
+    const finalResponseMaxTokens = this.#config.finalResponseMaxTokens!;
+    const remainingTurns = Math.max(0, ctx.maxTurns - ctx.turn + 1);
+    const utilization = ctx.maxUsd === undefined || ctx.maxUsd === 0
+      ? (ctx.runUsd > 0 ? Number.POSITIVE_INFINITY : 0)
+      : ctx.runUsd / ctx.maxUsd;
+    const status = [
+      `Turn ${ctx.turn} of ${ctx.maxTurns}; ${remainingTurns} request(s) remain including this one.`,
+      spendText(ctx.runUsd, ctx.maxUsd),
+      `Persistent workspace change from the run baseline: ${ctx.workspaceDiffersFromBaseline ? "yes" : "no"}.`,
+    ].join(" ");
+
+    if (
+      this.#config.completionRequiresWorkspaceChange
+      && !ctx.workspaceDiffersFromBaseline
+      && ctx.finalizationInterventions >= this.#config.maxFinalizationInterventions
+    ) {
+      return {
+        action: "halt",
+        phase: "finalize",
+        reason: "repeated_no_progress",
+        control: status,
+        toolMode: "none",
+        validationTurnsRemaining: validationAllowance,
+        finalResponseReserved: false,
+        rejectTextCompletion: true,
+        countsAsFinalizationIntervention: false,
+        haltReason: `No persistent workspace change after ${ctx.finalizationInterventions} required finalization attempts`,
+      };
+    }
+
+    if (ctx.workspaceDiffersFromBaseline) {
+      const validationTurnsRemaining = Math.max(
+        0,
+        validationAllowance - ctx.consecutiveNoProgressTurns,
+      );
+      if (remainingTurns === 1 || ctx.consecutiveNoProgressTurns > validationAllowance) {
+        return {
+          action: "continue",
+          phase: "final_response",
+          reason: "final_response_reserve",
+          control: `${status}\nFINAL RESPONSE REQUIRED: tools are disabled. Give a concise completion response summarizing the result and any bounded validation performed; do not begin or propose new work.`,
+          requestMaxTokens: clampMaxTokens(ctx.baseMaxTokens, finalResponseMaxTokens),
+          offeredToolNames: [],
+          toolChoice: "none",
+          toolMode: "none",
+          validationTurnsRemaining,
+          finalResponseReserved: true,
+          deferTextCompletionToFinalResponse: false,
+          rejectTextCompletion: false,
+          countsAsFinalizationIntervention: false,
+        };
+      }
+
+      if (ctx.consecutiveNoProgressTurns < validationAllowance) {
+        return {
+          action: "continue",
+          phase: "validate",
+          reason: "post_mutation_validation",
+          control: `${status}\nVALIDATION REQUIRED: run one bounded validation or inspect the changed deliverable, fix any critical issue you find, and avoid opening new exploratory branches.`,
+          requestMaxTokens: clampMaxTokens(ctx.baseMaxTokens, this.#config.finalizeMaxTokens),
+          toolMode: "auto",
+          validationTurnsRemaining,
+          finalResponseReserved: false,
+          deferTextCompletionToFinalResponse: true,
+          rejectTextCompletion: false,
+          countsAsFinalizationIntervention: false,
+        };
+      }
+
+      return {
+        action: "continue",
+        phase: "finalize",
+        reason: "validation_complete",
+        control: `${status}\nFINALIZATION REQUIRED: the validation allowance is complete. Apply only a known critical correction if needed, then finish; do not begin new exploratory validation.`,
+        requestMaxTokens: clampMaxTokens(ctx.baseMaxTokens, this.#config.finalizeMaxTokens),
+        toolMode: "auto",
+        validationTurnsRemaining,
+        finalResponseReserved: false,
+        deferTextCompletionToFinalResponse: true,
+        rejectTextCompletion: false,
+        countsAsFinalizationIntervention: false,
+      };
+    }
+
+    const turnReserve = remainingTurns === 1 || remainingTurns <= this.#config.reserveTurns;
+    const finalBudget = utilization >= this.#config.finalizeAtUsdPct;
+    const draftBudget = utilization >= this.#config.draftAtUsdPct;
+    const noProgress = ctx.consecutiveNoProgressTurns >= this.#config.draftAfterNoProgressTurns;
+    let phase: OrchestrationPolicyDecision["phase"] = "work";
+    let reason: OrchestrationPolicyDecision["reason"];
+    if (ctx.finalizationInterventions > 0 || finalBudget || turnReserve) {
+      phase = "finalize";
+      reason = turnReserve ? "turn_reserve" : finalBudget ? "budget_reserve" : "no_progress";
+    } else if (noProgress || draftBudget) {
+      phase = "draft_required";
+      reason = noProgress ? "no_progress" : "budget_reserve";
+    }
+
+    const directWrites = ctx.tools.filter((tool) => tool.progressRole === "direct_workspace_write");
+    const workspaceWrites = ctx.tools.filter((tool) => tool.progressRole !== "none");
+    const forcedDraft = phase !== "work";
+    const offered = forcedDraft
+      ? (directWrites.length > 0 ? directWrites : workspaceWrites)
+      : ctx.tools;
+    const preferredWrite = directWrites.find((tool) => tool.name === "write_file") ?? directWrites[0];
+    const toolChoice = forcedDraft
+      ? (preferredWrite === undefined ? "required" as const : { name: preferredWrite.name })
+      : undefined;
+    const phaseInstruction = phase === "work"
+      ? "Continue the task, but keep required workspace deliverables ahead of optional exploration."
+      : "FINALIZATION REQUIRED: stop scratch-only investigation and create or update the smallest viable requested deliverable in the workspace now. Use the forced write tool for the actual deliverable, not a disposable test file; validation can follow after a persistent draft exists.";
+
+    return {
+      action: "continue",
+      phase,
+      ...(reason === undefined ? {} : { reason }),
+      control: `${status}\n${phaseInstruction}`,
+      requestMaxTokens: phase === "work"
+        ? ctx.baseMaxTokens
+        : clampMaxTokens(
+            ctx.baseMaxTokens,
+            phase === "draft_required" ? this.#config.draftMaxTokens : this.#config.finalizeMaxTokens,
+          ),
+      ...(forcedDraft && offered.length > 0 ? { offeredToolNames: offered.map((tool) => tool.name) } : {}),
+      ...(toolChoice === undefined ? {} : { toolChoice }),
+      toolMode: forcedDraft ? "direct_write_required" : "auto",
+      validationTurnsRemaining: validationAllowance,
+      finalResponseReserved: false,
+      deferTextCompletionToFinalResponse: false,
+      rejectTextCompletion: this.#config.completionRequiresWorkspaceChange,
       countsAsFinalizationIntervention: forcedDraft,
     };
   }
