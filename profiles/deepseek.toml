@@ -1,5 +1,6 @@
 id = "deepseek"
 label = "DeepSeek V4 Pro"
+provider = "deepseek"
 adapter = "anthropic"
 model = "deepseek-v4-pro"
 base_url = "https://api.deepseek.com/anthropic"

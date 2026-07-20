@@ -135,6 +135,8 @@ export interface EngineDialect {
 export interface EngineProfile {
   id: string;
   label?: string;
+  /** Vendor provenance; distinct from the wire-protocol adapter. */
+  provider: string;
   adapter: EngineAdapter;
   model: string;
   baseUrl: string;

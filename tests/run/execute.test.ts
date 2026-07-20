@@ -119,6 +119,7 @@ async function createProfileDirectory(root: string, options: ProfileOptions = {}
     [
       `id = "${id}"`,
       `label = "Fixture ${id}"`,
+      'provider = "fixture-provider"',
       'adapter = "anthropic"',
       'model = "fixture-model"',
       'base_url = "https://provider.invalid"',

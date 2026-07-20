@@ -1,20 +1,22 @@
 id = "kimi-k3"
 label = "Kimi K3"
+provider = "moonshot"
 adapter = "openai"
 model = "kimi-k3"
 base_url = "https://api.moonshot.ai/v1"
 endpoint = "/chat/completions"
 api_key_env = "MOONSHOT_API_KEY"
 auth = "bearer"
-effective_context_tokens = 300000
+effective_context_tokens = 1000000
 chars_per_token = 3.6
-default_max_tokens = 65536
+default_max_tokens = 131072
 
 [defaults]
 reasoning_effort = "max"
 
 [dialect]
 strict_tool_schemas = true
+max_tokens_param = "max_completion_tokens"
 supports_temperature = false
 
 [pricing]

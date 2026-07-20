@@ -1,5 +1,6 @@
 id = "kimi-k2.7"
 label = "Kimi K2.7"
+provider = "moonshot"
 adapter = "openai"
 model = "kimi-k2.7-code"
 base_url = "https://api.moonshot.ai/v1"

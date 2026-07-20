@@ -250,6 +250,7 @@ describe("OpenAI Chat Completions adapter", () => {
                 role: "assistant",
                 content: null,
                 reasoning_content: "I need to inspect the file first.",
+                provider_extension: { continuation_id: "continue-k3" },
                 tool_calls: [{
                   id: "call-k3",
                   type: "function",
@@ -295,7 +296,10 @@ describe("OpenAI Chat Completions adapter", () => {
         argsJson: "{\"path\":\"README.md\"}",
       }],
       providerData: {
-        openai: { reasoning_content: "I need to inspect the file first." },
+        openai: {
+          reasoning_content: "I need to inspect the file first.",
+          provider_extension: { continuation_id: "continue-k3" },
+        },
       },
     });
 
@@ -322,6 +326,7 @@ describe("OpenAI Chat Completions adapter", () => {
       role: "assistant",
       content: null,
       reasoning_content: "I need to inspect the file first.",
+      provider_extension: { continuation_id: "continue-k3" },
       tool_calls: [{
         id: "call-k3",
         type: "function",

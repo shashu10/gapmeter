@@ -18,6 +18,7 @@ import type {
   EngineAuth,
   FetchLike,
   GenParams,
+  JsonObject,
   Msg,
   MsgPart,
   ToolChoice,
@@ -318,9 +319,15 @@ export class OpenAIChatCompletionsEngine implements Engine {
         argsJson: call.argsJson,
       });
     }
-    const providerData = choice.message.reasoning_content === undefined
+    const {
+      role: _role,
+      content: _content,
+      tool_calls: _toolCalls,
+      ...opaqueAssistantFields
+    } = choice.message;
+    const providerData = Object.keys(opaqueAssistantFields).length === 0
       ? undefined
-      : { openai: { reasoning_content: choice.message.reasoning_content } };
+      : { openai: opaqueAssistantFields as JsonObject };
 
     const reportedInputTokens = parsed.data.usage.prompt_tokens;
     const cacheReadTokens = parsed.data.usage.prompt_tokens_details?.cached_tokens === undefined

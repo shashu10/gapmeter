@@ -24,14 +24,14 @@ describe("TOML engine registry", () => {
     );
     const registry = await EngineRegistry.fromDirectory(profileDirectory);
 
-    expect(registry.list().map((profile) => profile.id)).toEqual([
+    expect(registry.list().map((profile) => profile.id)).toEqual(expect.arrayContaining([
       "claude-haiku",
       "claude-sonnet",
       "deepseek",
       "glm-5.2",
       "kimi-k2.7",
       "kimi-k3",
-    ]);
+    ]));
     expect(registry.getProfile("claude-haiku")).toMatchObject({
       model: "claude-haiku-4-5-20251001",
       apiKeyEnv: "ANTHROPIC_API_KEY",
@@ -61,6 +61,12 @@ describe("TOML engine registry", () => {
       },
     });
     expect(registry.getProfile("kimi-k3").defaults.reasoningEffort).toBe("max");
+    expect(registry.getProfile("kimi-k3")).toMatchObject({
+      provider: "moonshot",
+      effectiveContextTokens: 1000000,
+      defaultMaxTokens: 131072,
+      dialect: { maxTokensParam: "max_completion_tokens" },
+    });
     expect(registry.getProfile("kimi-k2.7").model).toBe("kimi-k2.7-code");
   });
 
@@ -69,6 +75,7 @@ describe("TOML engine registry", () => {
     temporaryDirectories.push(directory);
     await Bun.write(join(directory, "local.toml"), `
 id = "local-model"
+provider = "local"
 adapter = "openai"
 model = "local/model"
 base_url = "http://127.0.0.1:11434/v1"

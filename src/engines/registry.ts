@@ -65,6 +65,7 @@ const DialectValueSchema = z.union([z.string(), z.number(), z.boolean()]);
 const RawEngineProfileSchema = z.object({
   id: z.string().min(1).regex(/^[a-z0-9][a-z0-9._-]*$/),
   label: z.string().min(1).optional(),
+  provider: z.string().min(1).regex(/^[a-z0-9][a-z0-9._-]*$/),
   adapter: z.enum(["anthropic", "openai"]),
   model: z.string().min(1),
   base_url: z.string().url(),
@@ -152,6 +153,7 @@ function normalizeProfile(raw: RawEngineProfile): EngineProfile {
   return {
     id: raw.id,
     ...(raw.label === undefined ? {} : { label: raw.label }),
+    provider: raw.provider,
     adapter: raw.adapter,
     model: raw.model,
     baseUrl: raw.base_url,

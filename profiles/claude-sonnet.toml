@@ -1,5 +1,6 @@
 id = "claude-sonnet"
 label = "Claude Sonnet 5"
+provider = "anthropic"
 adapter = "anthropic"
 model = "claude-sonnet-5"
 base_url = "https://api.anthropic.com"
