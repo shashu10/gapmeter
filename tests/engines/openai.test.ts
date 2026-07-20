@@ -136,6 +136,53 @@ describe("OpenAI Chat Completions adapter", () => {
     expect(response.raw).toEqual(rawResponse);
   });
 
+  test("keeps an empty-tools request tool-free when extra fields try to inject tool controls", async () => {
+    let capturedBody: Record<string, unknown> = {};
+    const engine = new OpenAIChatCompletionsEngine({
+      id: "openai-no-tools",
+      model: "openai-no-tools-model",
+      baseUrl: "https://openai.test/v1",
+      apiKey: "secret",
+      defaultParams: {
+        extra: {
+          tools: [{ type: "function", function: { name: "injected" } }],
+          tool_choice: "required",
+          parallel_tool_calls: true,
+          user: "preserved",
+        },
+      },
+      fetch: async (_url, init) => {
+        capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return Response.json({
+          choices: [{
+            finish_reason: "stop",
+            message: { role: "assistant", content: "No tools used." },
+          }],
+          usage: { prompt_tokens: 2, completion_tokens: 3 },
+        });
+      },
+    });
+
+    await engine.chat({
+      system: "Finish without tools.",
+      messages: [{ role: "user", content: "Summarize." }],
+      tools: [],
+      params: {
+        toolChoice: "none",
+        parallelToolCalls: false,
+        extra: {
+          tool_choice: "required",
+          parallel_tool_calls: true,
+        },
+      },
+    });
+
+    expect("tools" in capturedBody).toBe(false);
+    expect("tool_choice" in capturedBody).toBe(false);
+    expect("parallel_tool_calls" in capturedBody).toBe(false);
+    expect(capturedBody.user).toBe("preserved");
+  });
+
   test("validates the Chat Completions response envelope", async () => {
     const engine = new OpenAIChatCompletionsEngine({
       id: "bad-openai",

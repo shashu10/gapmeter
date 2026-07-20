@@ -241,6 +241,13 @@ export class OpenAIChatCompletionsEngine implements Engine {
       [this.#maxTokensParam]: params.maxTokens ?? this.#defaultMaxTokens,
     };
 
+    // Typed request fields are authoritative over the provider escape hatch.
+    // In particular, an empty tool list must not inherit tool controls from
+    // profile/request `extra` values.
+    delete body.tools;
+    delete body.tool_choice;
+    delete body.parallel_tool_calls;
+
     if (req.tools.length > 0) {
       body.tools = req.tools.map((tool) => ({
         type: "function",

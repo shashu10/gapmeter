@@ -156,6 +156,45 @@ describe("Anthropic Messages adapter", () => {
     });
   });
 
+  test("keeps an empty-tools request tool-free when extra fields try to inject tools", async () => {
+    let capturedBody: Record<string, unknown> = {};
+    const engine = new AnthropicMessagesEngine({
+      id: "anthropic-no-tools",
+      model: "anthropic-no-tools-model",
+      baseUrl: "https://anthropic.test",
+      apiKey: "secret",
+      defaultParams: {
+        extra: {
+          tools: [{ name: "injected", input_schema: { type: "object" } }],
+          tool_choice: { type: "any" },
+          metadata: { source: "preserved" },
+        },
+      },
+      fetch: async (_url, init) => {
+        capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return Response.json({
+          content: [{ type: "text", text: "No tools used." }],
+          stop_reason: "end_turn",
+          usage: { input_tokens: 2, output_tokens: 3 },
+        });
+      },
+    });
+
+    await engine.chat({
+      system: "Finish without tools.",
+      messages: [{ role: "user", content: "Summarize." }],
+      tools: [],
+      params: {
+        toolChoice: "none",
+        extra: { tool_choice: { type: "tool", name: "also-injected" } },
+      },
+    });
+
+    expect("tools" in capturedBody).toBe(false);
+    expect("tool_choice" in capturedBody).toBe(false);
+    expect(capturedBody.metadata).toEqual({ source: "preserved" });
+  });
+
   test("rejects malformed successful responses with a protocol error", async () => {
     const engine = new AnthropicMessagesEngine({
       id: "bad-anthropic",

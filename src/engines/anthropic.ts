@@ -258,6 +258,12 @@ export class AnthropicMessagesEngine implements Engine {
       stream: false,
     };
 
+    // Typed request fields are authoritative over the provider escape hatch.
+    // In particular, an empty tool list must not inherit tool definitions or a
+    // tool choice from profile/request `extra` values.
+    delete body.tools;
+    delete body.tool_choice;
+
     if (req.tools.length > 0) {
       body.tools = req.tools.map((tool) => ({
         name: tool.name,
