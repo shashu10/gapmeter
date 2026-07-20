@@ -537,7 +537,7 @@ class HarborConfigTests(unittest.TestCase):
             {
                 "engine_id": "claude-sonnet",
                 "max_turns": 32,
-                "max_tokens": 32768,
+                "max_tokens": 8192,
                 "max_usd": 5.0,
                 "allow_network": False,
             },

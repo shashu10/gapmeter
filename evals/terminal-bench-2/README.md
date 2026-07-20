@@ -119,8 +119,8 @@ adapter from this checkout; it is unrelated to the provider key.
 
 When establishing a working baseline matters more than minimizing cost, use
 the pinned Sonnet configuration. It still runs exactly one task once with no
-retry, but allows 32 turns, 32,768 output tokens per ordinary request, and a
-$5 hard run cap. The cap is a ceiling, not expected spend.
+retry, but allows 32 turns, 8,192 output tokens in every phase, and a $5 hard
+run cap. The cap is a ceiling, not expected spend.
 
 ```sh
 GAPMETER_JOB_DIR="./jobs/terminal-bench-2/regex-log-gapmeter-sonnet-success-$(date +%Y%m%d-%H%M%S)"
