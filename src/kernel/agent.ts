@@ -78,6 +78,9 @@ export const FINAL_RESPONSE_RESERVED_FEEDBACK =
 export const EMPTY_COMPLETION_RESPONSE_STOP_REASON = "empty_completion_response";
 export const EMPTY_COMPLETION_RESPONSE_REASON =
   "Model returned no non-whitespace text during the reserved completion turn";
+export const EMPTY_COMPLETION_RETRY_STOP_REASON = "empty_completion_retry";
+export const EMPTY_COMPLETION_RETRY_FEEDBACK =
+  "Harness received an empty response during the reserved completion turn. Reply now with one concise, non-whitespace completion summary. Tools remain disabled; do not continue work.";
 export const TRUNCATED_VALIDATION_RESPONSE_STOP_REASON = "truncated_validation_response";
 export const TRUNCATED_VALIDATION_RESPONSE_FEEDBACK =
   "Harness preserved the validation allowance because the response ended at max_tokens before producing a complete tool call. Retry with one compact, schema-valid tool call and no exploratory preamble.";
@@ -109,6 +112,7 @@ interface InitialAgentState {
     workspaceDiffersFromBaseline: boolean;
     consecutiveNoProgressTurns: number;
     consecutiveValidationFailureTurns: number;
+    emptyCompletionRetriesUsed: number;
     finalizationInterventions: number;
   };
   terminal?: {
@@ -125,6 +129,7 @@ type TurnProgress = Pick<
   | "workspaceDiffersFromBaseline"
   | "consecutiveNoProgressTurns"
   | "consecutiveValidationFailureTurns"
+  | "emptyCompletionRetriesUsed"
   | "finalizationInterventions"
 >;
 
@@ -286,6 +291,7 @@ async function reconstructAgentState(
   let workspaceDiffersFromBaseline = false;
   let consecutiveNoProgressTurns = 0;
   let consecutiveValidationFailureTurns = 0;
+  let emptyCompletionRetriesUsed = 0;
   let finalizationInterventions = 0;
 
   for (const event of events) {
@@ -372,6 +378,8 @@ async function reconstructAgentState(
         consecutiveNoProgressTurns = payload.consecutiveNoProgressTurns ?? consecutiveNoProgressTurns;
         consecutiveValidationFailureTurns = payload.consecutiveValidationFailureTurns
           ?? consecutiveValidationFailureTurns;
+        emptyCompletionRetriesUsed = payload.emptyCompletionRetriesUsed
+          ?? emptyCompletionRetriesUsed;
         finalizationInterventions = payload.finalizationInterventions ?? finalizationInterventions;
         if (modelError !== undefined) {
           terminal = {
@@ -397,6 +405,9 @@ async function reconstructAgentState(
           terminal = undefined;
         } else if (payload.stopReason === TRUNCATED_VALIDATION_RESPONSE_STOP_REASON) {
           messages.push({ role: "user", content: TRUNCATED_VALIDATION_RESPONSE_FEEDBACK });
+          terminal = undefined;
+        } else if (payload.stopReason === EMPTY_COMPLETION_RETRY_STOP_REASON) {
+          messages.push({ role: "user", content: EMPTY_COMPLETION_RETRY_FEEDBACK });
           terminal = undefined;
         } else if (payload.stopReason === RESPONSE_ONLY_TOOL_CALL_STOP_REASON) {
           terminal = {
@@ -431,6 +442,7 @@ async function reconstructAgentState(
       workspaceDiffersFromBaseline,
       consecutiveNoProgressTurns,
       consecutiveValidationFailureTurns,
+      emptyCompletionRetriesUsed,
       finalizationInterventions,
     },
     ...(terminal === undefined ? {} : { terminal }),
@@ -502,6 +514,7 @@ export class AgentRunner {
             workspaceDiffersFromBaseline: false,
             consecutiveNoProgressTurns: 0,
             consecutiveValidationFailureTurns: 0,
+            emptyCompletionRetriesUsed: 0,
             finalizationInterventions: 0,
           },
         };
@@ -511,13 +524,17 @@ export class AgentRunner {
       : new WorkspaceProgressOrchestrationPolicy(this.#options.orchestration);
     let consecutiveNoProgressTurns = initial.progress.consecutiveNoProgressTurns;
     let consecutiveValidationFailureTurns = initial.progress.consecutiveValidationFailureTurns;
+    let emptyCompletionRetriesUsed = initial.progress.emptyCompletionRetriesUsed;
     let finalizationInterventions = initial.progress.finalizationInterventions;
     const recordsValidationFailures = this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY;
+    const emptyCompletionRetryLimit = this.#options.orchestration?.emptyCompletionRetries ?? 0;
+    const recordsEmptyCompletionRetries = this.#options.orchestration?.emptyCompletionRetries !== undefined;
     const currentProgress = (workspaceChanged: boolean): TurnProgress => ({
       workspaceChanged,
       workspaceDiffersFromBaseline,
       consecutiveNoProgressTurns,
       ...(recordsValidationFailures ? { consecutiveValidationFailureTurns } : {}),
+      ...(recordsEmptyCompletionRetries ? { emptyCompletionRetriesUsed } : {}),
       finalizationInterventions,
     });
     const recordedTrees = trace
@@ -563,6 +580,7 @@ export class AgentRunner {
               ...(maxUsd === undefined ? {} : { maxUsd }),
               consecutiveNoProgressTurns,
               consecutiveValidationFailureTurns,
+              ...(recordsEmptyCompletionRetries ? { emptyCompletionRetriesUsed } : {}),
               finalizationInterventions,
               workspaceDiffersFromBaseline,
               baseMaxTokens: params.maxTokens,
@@ -699,6 +717,13 @@ export class AgentRunner {
                         requireNonEmptyTextCompletion:
                           orchestration.requireNonEmptyTextCompletion ?? false,
                       }),
+                  ...(orchestration.emptyCompletionRetriesRemaining === undefined
+                    ? {}
+                    : {
+                        emptyCompletionRetriesUsed,
+                        emptyCompletionRetriesRemaining:
+                          orchestration.emptyCompletionRetriesRemaining,
+                      }),
                 },
               }),
         },
@@ -785,6 +810,7 @@ export class AgentRunner {
           if (
             workspaceDiffersFromBaseline
             && orchestration?.preserveValidationOnToolFailure === true
+            && orchestration.toolMode !== "none"
           ) {
             consecutiveValidationFailureTurns += 1;
             messages.push({ role: "user", content: TRUNCATED_VALIDATION_RESPONSE_FEEDBACK });
@@ -847,6 +873,24 @@ export class AgentRunner {
           orchestration?.requireNonEmptyTextCompletion === true
           && completionText === undefined
         ) {
+          if (
+            (orchestration.emptyCompletionRetriesRemaining ?? 0) > 0
+            && emptyCompletionRetriesUsed < emptyCompletionRetryLimit
+            && turn < maxTurns
+          ) {
+            consecutiveNoProgressTurns += 1;
+            emptyCompletionRetriesUsed += 1;
+            messages.push({ role: "user", content: EMPTY_COMPLETION_RETRY_FEEDBACK });
+            await this.#endTurn(
+              turn,
+              EMPTY_COMPLETION_RETRY_STOP_REASON,
+              0,
+              turnUsd,
+              runUsd,
+              currentProgress(false),
+            );
+            continue;
+          }
           await this.#endTurn(
             turn,
             EMPTY_COMPLETION_RESPONSE_STOP_REASON,

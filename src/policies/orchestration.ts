@@ -27,6 +27,8 @@ export interface WorkspaceProgressConfig {
   readonly validationMaxTokens?: number;
   /** v3 only: retries allowed after the first all-error validation tool turn. */
   readonly validationFailureRetries?: number;
+  /** v3 only: retries allowed after an empty reserved completion response. */
+  readonly emptyCompletionRetries?: number;
 }
 
 export interface ProgressToolDescriptor {
@@ -41,6 +43,7 @@ export interface OrchestrationPolicyContext {
   readonly maxUsd?: number;
   readonly consecutiveNoProgressTurns: number;
   readonly consecutiveValidationFailureTurns: number;
+  readonly emptyCompletionRetriesUsed?: number;
   readonly finalizationInterventions: number;
   readonly workspaceDiffersFromBaseline: boolean;
   readonly baseMaxTokens?: number;
@@ -78,6 +81,8 @@ export interface OrchestrationPolicyDecision {
   readonly rejectTruncatedToolCalls?: boolean;
   /** v3: remaining bounded repair requests after an all-error validation turn. */
   readonly validationFailureRetriesRemaining?: number;
+  /** v3: remaining bounded retries after an empty reserved completion. */
+  readonly emptyCompletionRetriesRemaining?: number;
   /** v3: a response-only completion must contain non-whitespace text. */
   readonly requireNonEmptyTextCompletion?: boolean;
   readonly rejectTextCompletion: boolean;
@@ -167,6 +172,15 @@ function validateConfig(config: WorkspaceProgressConfig): void {
       || config.validationFailureRetries < 0
     ) {
       throw new RangeError("validationFailureRetries must be a non-negative integer for v3");
+    }
+    if (
+      config.emptyCompletionRetries !== undefined
+      && (
+        !Number.isInteger(config.emptyCompletionRetries)
+        || config.emptyCompletionRetries < 0
+      )
+    ) {
+      throw new RangeError("emptyCompletionRetries must be a non-negative integer for v3");
     }
   }
 }
@@ -429,10 +443,19 @@ export class WorkspaceProgressOrchestrationPolicy implements OrchestrationPolicy
     const validationFailureRetriesRemaining = ctx.consecutiveValidationFailureTurns === 0
       ? validationFailureRetries
       : Math.max(0, validationFailureRetries - ctx.consecutiveValidationFailureTurns + 1);
+    const emptyCompletionRetriesRemaining = this.#config.emptyCompletionRetries === undefined
+      ? undefined
+      : Math.max(
+          0,
+          this.#config.emptyCompletionRetries - (ctx.emptyCompletionRetriesUsed ?? 0),
+        );
     const recoveryFields = {
       preserveValidationOnToolFailure: true,
       rejectTruncatedToolCalls: true,
       validationFailureRetriesRemaining,
+      ...(emptyCompletionRetriesRemaining === undefined
+        ? {}
+        : { emptyCompletionRetriesRemaining }),
       requireNonEmptyTextCompletion: false,
     } as const;
 
@@ -502,7 +525,10 @@ export class WorkspaceProgressOrchestrationPolicy implements OrchestrationPolicy
       };
     }
 
-    if (remainingTurns === 1 || ctx.consecutiveNoProgressTurns > validationAllowance) {
+    if (
+      remainingTurns <= (emptyCompletionRetriesRemaining ?? 0) + 1
+      || ctx.consecutiveNoProgressTurns > validationAllowance
+    ) {
       return {
         action: "continue",
         phase: "final_response",

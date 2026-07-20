@@ -3,12 +3,15 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import type { ChatRequest, ChatResponse, Engine } from "../src/engines/types.ts";
+import type { ChatRequest, ChatResponse, Engine, Msg } from "../src/engines/types.ts";
 import {
   AgentRunner,
+  EMPTY_COMPLETION_RETRY_FEEDBACK,
+  EMPTY_COMPLETION_RETRY_STOP_REASON,
   EMPTY_COMPLETION_RESPONSE_REASON,
   EMPTY_COMPLETION_RESPONSE_STOP_REASON,
   FINAL_RESPONSE_RESERVED_STOP_REASON,
+  OUTPUT_LIMIT_REASON,
   RESPONSE_ONLY_TOOL_CALL_REASON,
   RESPONSE_ONLY_TOOL_CALL_STOP_REASON,
   WORKSPACE_PROGRESS_REQUIRED_STOP_REASON,
@@ -72,6 +75,7 @@ function v3Config(overrides: Partial<WorkspaceProgressConfig> = {}): WorkspacePr
     strategy: WORKSPACE_PROGRESS_STRATEGY,
     validationMaxTokens: 128,
     validationFailureRetries: 2,
+    emptyCompletionRetries: 1,
     ...overrides,
   };
 }
@@ -92,6 +96,111 @@ function policyContext(overrides: Partial<OrchestrationPolicyContext> = {}): Orc
       { name: "write_file", progressRole: "direct_workspace_write" },
     ],
     ...overrides,
+  };
+}
+
+async function runEmptyCompletionScenario(
+  finalResponses: readonly ChatResponse[],
+  orchestration: WorkspaceProgressConfig = v3Config(),
+) {
+  const dataDirectory = await temporaryDirectory("gapmeter-empty-completion-data-");
+  const replayDataDirectory = await temporaryDirectory("gapmeter-empty-completion-replay-");
+  const workspace = await temporaryDirectory("gapmeter-empty-completion-workspace-");
+  const counters = { engineCalls: 0, liveToolCalls: 0 };
+  const requests: ChatRequest[] = [];
+  const engine: Engine = {
+    id: "empty-completion-script",
+    model: "empty-completion-script-1",
+    async chat(request): Promise<ChatResponse> {
+      requests.push(request);
+      counters.engineCalls += 1;
+      if (counters.engineCalls === 1) {
+        return {
+          toolCalls: [{
+            name: "write_file",
+            argsJson: '{"path":"answer.txt","content":"done\\n"}',
+            callId: "write-answer",
+          }],
+          usage: { inputTokens: 10, outputTokens: 3 },
+          stopReason: "tool_use",
+          raw: { turn: counters.engineCalls },
+        };
+      }
+      if (counters.engineCalls === 2) {
+        return {
+          toolCalls: [{ name: "inspect", argsJson: "{}", callId: "inspect-answer" }],
+          usage: { inputTokens: 10, outputTokens: 2 },
+          stopReason: "tool_use",
+          raw: { turn: counters.engineCalls },
+        };
+      }
+      if (counters.engineCalls === 3) {
+        return {
+          text: "Ready.",
+          usage: { inputTokens: 10, outputTokens: 2 },
+          stopReason: "end_turn",
+          raw: { turn: counters.engineCalls },
+        };
+      }
+      const response = finalResponses[counters.engineCalls - 4] ?? finalResponses.at(-1);
+      if (response === undefined) throw new Error("Missing scripted final response");
+      return response;
+    },
+  };
+  const inspectTool = defineTool({
+    name: "inspect",
+    description: "Inspect the deliverable.",
+    sideEffect: "none",
+    progressRole: "none",
+    inputSchema: z.object({}).strict(),
+    execute: async () => {
+      counters.liveToolCalls += 1;
+      return { output: "looks good" };
+    },
+  });
+  const writeTool = defineTool({
+    name: "write_file",
+    description: "Write a persistent workspace file.",
+    sideEffect: "workspace",
+    progressRole: "direct_workspace_write",
+    inputSchema: z.object({ path: z.string(), content: z.string() }).strict(),
+    execute: async (input, context) => {
+      counters.liveToolCalls += 1;
+      await writeFile(join(context.workspace, input.path), input.content, "utf8");
+      return { output: `Wrote ${input.path}` };
+    },
+  });
+  const session = await RunSession.create({
+    dataDirectory,
+    instruction: "Create answer.txt.",
+    engine: engine.id,
+    model: engine.model,
+    workspace,
+    resolvedConfig: {
+      params: { maxTokens: 1_000 },
+      limits: { maxTurns: 6 },
+      orchestration,
+    },
+  });
+  const run = await new AgentRunner({
+    session,
+    engine,
+    tools: [inspectTool, writeTool],
+    workspace,
+    system: "Create the requested workspace deliverable.",
+    instruction: "Create answer.txt.",
+    params: { maxTokens: 1_000 },
+    maxTurns: 6,
+    orchestration,
+  }).run();
+
+  return {
+    counters,
+    replayDataDirectory,
+    requests,
+    run,
+    session,
+    tools: [inspectTool, writeTool] as const,
   };
 }
 
@@ -117,6 +226,10 @@ describe("workspace-progress orchestration policy", () => {
       ...v3Config(),
       validationFailureRetries: -1,
     })).toThrow("validationFailureRetries must be a non-negative integer for v3");
+    expect(() => new WorkspaceProgressOrchestrationPolicy({
+      ...v3Config(),
+      emptyCompletionRetries: -1,
+    })).toThrow("emptyCompletionRetries must be a non-negative integer for v3");
 
     expect(() => new WorkspaceProgressOrchestrationPolicy({
       strategy: LEGACY_WORKSPACE_PROGRESS_STRATEGY,
@@ -227,6 +340,44 @@ describe("workspace-progress orchestration policy", () => {
       validationTurnsRemaining: 1,
       finalResponseReserved: true,
     });
+  });
+
+  test("v3 reserves one additional tool-free turn for an empty-completion retry", () => {
+    const policy = new WorkspaceProgressOrchestrationPolicy(v3Config());
+    const firstAttempt = policy.decide(
+      policyContext({ turn: 7, maxTurns: 8, consecutiveNoProgressTurns: 0 }),
+      EMPTY_TRACE_READER,
+    );
+    expect(firstAttempt).toMatchObject({
+      phase: "final_response",
+      reason: "final_response_reserve",
+      toolMode: "none",
+      emptyCompletionRetriesRemaining: 1,
+    });
+
+    const retry = policy.decide(
+      policyContext({
+        turn: 8,
+        maxTurns: 8,
+        consecutiveNoProgressTurns: 1,
+        emptyCompletionRetriesUsed: 1,
+      }),
+      EMPTY_TRACE_READER,
+    );
+    expect(retry).toMatchObject({
+      phase: "final_response",
+      reason: "final_response_reserve",
+      toolMode: "none",
+      emptyCompletionRetriesRemaining: 0,
+    });
+
+    const legacyBound = new WorkspaceProgressOrchestrationPolicy(
+      v3Config({ emptyCompletionRetries: undefined }),
+    ).decide(
+      policyContext({ turn: 7, maxTurns: 8, consecutiveNoProgressTurns: 0 }),
+      EMPTY_TRACE_READER,
+    );
+    expect(legacyBound.phase).toBe("validate");
   });
 
   test("preserves post-mutation validation inside ordinary turn and budget reserves", () => {
@@ -989,7 +1140,7 @@ describe("workspace-progress orchestration", () => {
       workspace,
       resolvedConfig: {
         params: { maxTokens: 1_000 },
-        limits: { maxTurns: 6 },
+        limits: { maxTurns: 7 },
         orchestration,
       },
     });
@@ -1002,7 +1153,7 @@ describe("workspace-progress orchestration", () => {
       system: "Create and validate the requested workspace deliverable.",
       instruction: "Create and validate answer.txt.",
       params: { maxTokens: 1_000 },
-      maxTurns: 6,
+      maxTurns: 7,
       orchestration,
     }).run();
 
@@ -1076,106 +1227,117 @@ describe("workspace-progress orchestration", () => {
     expect((await readTraceFile(replay.tracePath)).map(semanticEvent)).toEqual(events.map(semanticEvent));
   });
 
-  test("v3 rejects and replays an empty reserved completion response", async () => {
-    const dataDirectory = await temporaryDirectory("gapmeter-empty-completion-data-");
-    const replayDataDirectory = await temporaryDirectory("gapmeter-empty-completion-replay-");
-    const workspace = await temporaryDirectory("gapmeter-empty-completion-workspace-");
-    let engineCalls = 0;
-    let liveToolCalls = 0;
-    const engine: Engine = {
-      id: "empty-completion-script",
-      model: "empty-completion-script-1",
-      async chat(): Promise<ChatResponse> {
-        engineCalls += 1;
-        if (engineCalls === 1) {
-          return {
-            toolCalls: [{
-              name: "write_file",
-              argsJson: '{"path":"answer.txt","content":"done\\n"}',
-              callId: "write-answer",
-            }],
-            usage: { inputTokens: 10, outputTokens: 3 },
-            stopReason: "tool_use",
-            raw: { turn: engineCalls },
-          };
-        }
-        if (engineCalls === 2) {
-          return {
-            toolCalls: [{ name: "inspect", argsJson: "{}", callId: "inspect-answer" }],
-            usage: { inputTokens: 10, outputTokens: 2 },
-            stopReason: "tool_use",
-            raw: { turn: engineCalls },
-          };
-        }
-        if (engineCalls === 3) {
-          return {
-            text: "Ready.",
-            usage: { inputTokens: 10, outputTokens: 2 },
-            stopReason: "end_turn",
-            raw: { turn: engineCalls },
-          };
-        }
-        return {
-          assistantMessage: { role: "assistant", content: [] },
-          usage: { inputTokens: 10, outputTokens: 1 },
-          stopReason: "end_turn",
-          raw: { turn: engineCalls },
-        };
+  test("v3 retries one empty reserved completion and replays the recovery", async () => {
+    const scenario = await runEmptyCompletionScenario([
+      {
+        text: "",
+        assistantMessage: {
+          role: "assistant",
+          content: [{ type: "text", text: "" }],
+          providerData: {
+            anthropic: {
+              content: [
+                { type: "thinking", thinking: "", signature: "signed-empty-thinking" },
+                { type: "text", text: "" },
+              ],
+            },
+          },
+        },
+        usage: { inputTokens: 10, outputTokens: 1 },
+        stopReason: "end_turn",
+        raw: { final: "empty" },
       },
-    };
-    const inspectTool = defineTool({
-      name: "inspect",
-      description: "Inspect the deliverable.",
-      sideEffect: "none",
-      progressRole: "none",
-      inputSchema: z.object({}).strict(),
-      execute: async () => {
-        liveToolCalls += 1;
-        return { output: "looks good" };
+      {
+        text: "Created and validated answer.txt.",
+        usage: { inputTokens: 10, outputTokens: 3 },
+        stopReason: "end_turn",
+        raw: { final: "complete" },
       },
-    });
-    const writeTool = defineTool({
-      name: "write_file",
-      description: "Write a persistent workspace file.",
-      sideEffect: "workspace",
-      progressRole: "direct_workspace_write",
-      inputSchema: z.object({ path: z.string(), content: z.string() }).strict(),
-      execute: async (input, context) => {
-        liveToolCalls += 1;
-        await writeFile(join(context.workspace, input.path), input.content, "utf8");
-        return { output: `Wrote ${input.path}` };
-      },
-    });
-    const orchestration = v3Config();
-    const session = await RunSession.create({
-      dataDirectory,
-      instruction: "Create answer.txt.",
-      engine: engine.id,
-      model: engine.model,
-      workspace,
-      resolvedConfig: {
-        params: { maxTokens: 1_000 },
-        limits: { maxTurns: 6 },
-        orchestration,
-      },
-    });
-    const run = await new AgentRunner({
-      session,
-      engine,
-      tools: [inspectTool, writeTool],
-      workspace,
-      system: "Create the requested workspace deliverable.",
-      instruction: "Create answer.txt.",
-      params: { maxTokens: 1_000 },
-      maxTurns: 6,
-      orchestration,
-    }).run();
+    ]);
 
-    expect(run).toMatchObject({ status: "aborted", turns: 4 });
-    expect(engineCalls).toBe(4);
-    expect(liveToolCalls).toBe(2);
-    const events = await readTraceFile(session.writer.path);
-    expect(turnEnds(events).at(-1)?.stopReason).toBe(EMPTY_COMPLETION_RESPONSE_STOP_REASON);
+    expect(scenario.run).toMatchObject({
+      status: "completed",
+      turns: 5,
+      text: "Created and validated answer.txt.",
+    });
+    expect(scenario.counters).toEqual({ engineCalls: 5, liveToolCalls: 2 });
+    expect(scenario.requests[3]?.tools).toEqual([]);
+    expect(scenario.requests[4]?.tools).toEqual([]);
+    expect(scenario.requests[4]?.messages.at(-1)).toEqual({
+      role: "user",
+      content: EMPTY_COMPLETION_RETRY_FEEDBACK,
+    });
+    expect(scenario.requests[4]?.messages.at(-2)?.providerData).toEqual({
+      anthropic: {
+        content: [
+          { type: "thinking", thinking: "", signature: "signed-empty-thinking" },
+          { type: "text", text: "" },
+        ],
+      },
+    });
+
+    const events = await readTraceFile(scenario.session.writer.path);
+    const finalTurns = turnEnds(events).slice(-2);
+    expect(finalTurns[0]).toMatchObject({
+      stopReason: EMPTY_COMPLETION_RETRY_STOP_REASON,
+      emptyCompletionRetriesUsed: 1,
+    });
+    expect(finalTurns[1]).toMatchObject({
+      stopReason: "end_turn",
+      emptyCompletionRetriesUsed: 1,
+    });
+    const modelRequests = events.filter(
+      (event): event is KernelEvent<EventPayload<"model.request">> => event.type === "model.request",
+    );
+    expect(modelRequests.slice(-2).map((event) => event.payload.orchestration)).toEqual([
+      expect.objectContaining({
+        phase: "final_response",
+        emptyCompletionRetriesUsed: 0,
+        emptyCompletionRetriesRemaining: 1,
+        toolMode: "none",
+      }),
+      expect.objectContaining({
+        phase: "final_response",
+        emptyCompletionRetriesUsed: 1,
+        emptyCompletionRetriesRemaining: 0,
+        toolMode: "none",
+      }),
+    ]);
+
+    const replay = await replayDeterministically({
+      sourceTracePath: scenario.session.writer.path,
+      targetDataDirectory: scenario.replayDataDirectory,
+      tools: scenario.tools,
+    });
+    expect(replay.run).toMatchObject({
+      status: scenario.run.status,
+      turns: scenario.run.turns,
+      text: scenario.run.text,
+    });
+    expect(scenario.counters).toEqual({ engineCalls: 5, liveToolCalls: 2 });
+    expect((await readTraceFile(replay.tracePath)).map(semanticEvent)).toEqual(events.map(semanticEvent));
+  });
+
+  test("v3 aborts and replays after the bounded empty-completion retry is exhausted", async () => {
+    const emptyResponse: ChatResponse = {
+      assistantMessage: { role: "assistant", content: [] },
+      usage: { inputTokens: 10, outputTokens: 1 },
+      stopReason: "end_turn",
+      raw: { final: "empty" },
+    };
+    const scenario = await runEmptyCompletionScenario([emptyResponse, emptyResponse]);
+
+    expect(scenario.run).toMatchObject({ status: "aborted", turns: 5 });
+    expect(scenario.counters).toEqual({ engineCalls: 5, liveToolCalls: 2 });
+    const events = await readTraceFile(scenario.session.writer.path);
+    expect(turnEnds(events).slice(-2).map((event) => event.stopReason)).toEqual([
+      EMPTY_COMPLETION_RETRY_STOP_REASON,
+      EMPTY_COMPLETION_RESPONSE_STOP_REASON,
+    ]);
+    expect(turnEnds(events).at(-1)).toMatchObject({
+      emptyCompletionRetriesUsed: 1,
+      consecutiveNoProgressTurns: 3,
+    });
     const runEnds = events.filter(
       (event): event is KernelEvent<EventPayload<"run.end">> => event.type === "run.end",
     );
@@ -1185,13 +1347,164 @@ describe("workspace-progress orchestration", () => {
     });
 
     const replay = await replayDeterministically({
-      sourceTracePath: session.writer.path,
-      targetDataDirectory: replayDataDirectory,
-      tools: [inspectTool, writeTool],
+      sourceTracePath: scenario.session.writer.path,
+      targetDataDirectory: scenario.replayDataDirectory,
+      tools: scenario.tools,
+    });
+    expect(replay.run).toMatchObject({ status: "aborted", turns: 5 });
+    expect(scenario.counters).toEqual({ engineCalls: 5, liveToolCalls: 2 });
+    expect((await readTraceFile(replay.tracePath)).map(semanticEvent)).toEqual(events.map(semanticEvent));
+  });
+
+  test("v3 without the retry option preserves the legacy immediate empty-completion abort", async () => {
+    const emptyResponse: ChatResponse = {
+      assistantMessage: { role: "assistant", content: [] },
+      usage: { inputTokens: 10, outputTokens: 1 },
+      stopReason: "end_turn",
+      raw: { final: "empty" },
+    };
+    const scenario = await runEmptyCompletionScenario(
+      [emptyResponse],
+      v3Config({ emptyCompletionRetries: undefined }),
+    );
+
+    expect(scenario.run).toMatchObject({ status: "aborted", turns: 4 });
+    expect(scenario.counters).toEqual({ engineCalls: 4, liveToolCalls: 2 });
+    const events = await readTraceFile(scenario.session.writer.path);
+    expect(turnEnds(events).at(-1)?.stopReason).toBe(EMPTY_COMPLETION_RESPONSE_STOP_REASON);
+    expect(turnEnds(events).at(-1)?.emptyCompletionRetriesUsed).toBeUndefined();
+
+    const replay = await replayDeterministically({
+      sourceTracePath: scenario.session.writer.path,
+      targetDataDirectory: scenario.replayDataDirectory,
+      tools: scenario.tools,
     });
     expect(replay.run).toMatchObject({ status: "aborted", turns: 4 });
-    expect(engineCalls).toBe(4);
-    expect(liveToolCalls).toBe(2);
+    expect((await readTraceFile(replay.tracePath)).map(semanticEvent)).toEqual(events.map(semanticEvent));
+  });
+
+  test("v3 preserves the consumed empty-completion retry across a safe resume", async () => {
+    const dataDirectory = await temporaryDirectory("gapmeter-empty-resume-data-");
+    const workspace = await temporaryDirectory("gapmeter-empty-resume-workspace-");
+    const orchestration = v3Config();
+    const signedEmptyAssistant: Msg = {
+      role: "assistant" as const,
+      content: [{ type: "text" as const, text: "" }],
+      providerData: {
+        anthropic: {
+          content: [
+            { type: "thinking", thinking: "", signature: "signed-resume-thinking" },
+            { type: "text", text: "" },
+          ],
+        },
+      },
+    };
+    const session = await RunSession.create({
+      dataDirectory,
+      instruction: "Report the completed workspace task.",
+      engine: "empty-resume-script",
+      model: "empty-resume-script-1",
+      workspace,
+      resolvedConfig: {
+        params: { maxTokens: 1_000 },
+        limits: { maxTurns: 3 },
+        orchestration,
+      },
+    });
+    await session.startTurn(1);
+    await session.bus.emit({
+      type: "model.response",
+      payload: {
+        text: "",
+        stopReason: "end_turn",
+        assistantMessage: await session.blobs.storeText(JSON.stringify(signedEmptyAssistant)),
+      },
+    });
+    await session.endTurn(1, EMPTY_COMPLETION_RETRY_STOP_REASON, 0, {
+      workspaceChanged: false,
+      workspaceDiffersFromBaseline: true,
+      consecutiveNoProgressTurns: 3,
+      consecutiveValidationFailureTurns: 0,
+      emptyCompletionRetriesUsed: 1,
+      finalizationInterventions: 0,
+    });
+    await session.pause("simulated safe restart after the retry boundary");
+
+    let engineCalls = 0;
+    let resumedRequest: ChatRequest | undefined;
+    const engine: Engine = {
+      id: "empty-resume-script",
+      model: "empty-resume-script-1",
+      async chat(request): Promise<ChatResponse> {
+        engineCalls += 1;
+        resumedRequest = structuredClone(request);
+        return {
+          assistantMessage: signedEmptyAssistant,
+          usage: { inputTokens: 10, outputTokens: 1 },
+          stopReason: "end_turn",
+          raw: { final: "empty-again" },
+        };
+      },
+    };
+    const resumed = await RunSession.resume(session.writer.path);
+    const run = await new AgentRunner({
+      session: resumed,
+      engine,
+      tools: [],
+      workspace: resumed.workspace,
+      system: "Give the final response only.",
+      instruction: "Report the completed workspace task.",
+      params: { maxTokens: 1_000 },
+      maxTurns: 3,
+      orchestration,
+    }).run();
+
+    expect(run).toMatchObject({ status: "aborted", turns: 2 });
+    expect(engineCalls).toBe(1);
+    expect(resumedRequest?.tools).toEqual([]);
+    expect(resumedRequest?.messages.at(-2)?.providerData).toEqual(
+      signedEmptyAssistant.providerData,
+    );
+    expect(resumedRequest?.messages.at(-1)).toEqual({
+      role: "user",
+      content: EMPTY_COMPLETION_RETRY_FEEDBACK,
+    });
+    const events = await readTraceFile(session.writer.path);
+    expect(turnEnds(events).slice(-2).map((event) => ({
+      stopReason: event.stopReason,
+      retriesUsed: event.emptyCompletionRetriesUsed,
+    }))).toEqual([
+      { stopReason: EMPTY_COMPLETION_RETRY_STOP_REASON, retriesUsed: 1 },
+      { stopReason: EMPTY_COMPLETION_RESPONSE_STOP_REASON, retriesUsed: 1 },
+    ]);
+  });
+
+  test("v3 keeps a max-token final response terminal and never re-enables tools", async () => {
+    const scenario = await runEmptyCompletionScenario([{
+      text: "Partial",
+      usage: { inputTokens: 10, outputTokens: 64 },
+      stopReason: "max_tokens",
+      raw: { final: "truncated" },
+    }]);
+
+    expect(scenario.run).toMatchObject({ status: "aborted", turns: 4 });
+    expect(scenario.run).toHaveProperty("text", "Partial");
+    expect(scenario.counters).toEqual({ engineCalls: 4, liveToolCalls: 2 });
+    const events = await readTraceFile(scenario.session.writer.path);
+    expect(turnEnds(events).at(-1)?.stopReason).toBe("max_tokens");
+    const runEnd = events.filter(
+      (event): event is KernelEvent<EventPayload<"run.end">> => event.type === "run.end",
+    ).at(-1);
+    expect(runEnd?.payload).toEqual({ status: "aborted", reason: OUTPUT_LIMIT_REASON });
+    expect(scenario.requests.at(-1)?.tools).toEqual([]);
+
+    const replay = await replayDeterministically({
+      sourceTracePath: scenario.session.writer.path,
+      targetDataDirectory: scenario.replayDataDirectory,
+      tools: scenario.tools,
+    });
+    expect(replay.run).toMatchObject({ status: "aborted", turns: 4, text: "Partial" });
+    expect(scenario.counters).toEqual({ engineCalls: 4, liveToolCalls: 2 });
     expect((await readTraceFile(replay.tracePath)).map(semanticEvent)).toEqual(events.map(semanticEvent));
   });
 });

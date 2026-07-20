@@ -323,6 +323,7 @@ describe("executeLocalRun", () => {
         validationTurnsAfterMutation: 1,
         validationMaxTokens: 128000,
         validationFailureRetries: 2,
+        emptyCompletionRetries: 1,
         finalResponseMaxTokens: 128000,
       },
     });
@@ -462,6 +463,7 @@ describe("executeLocalRun", () => {
         workspaceDiffersFromBaseline: false,
         consecutiveNoProgressTurns: 1,
         consecutiveValidationFailureTurns: 0,
+        emptyCompletionRetriesUsed: 0,
         finalizationInterventions: 0,
       },
       {
@@ -472,6 +474,7 @@ describe("executeLocalRun", () => {
         workspaceDiffersFromBaseline: false,
         consecutiveNoProgressTurns: 2,
         consecutiveValidationFailureTurns: 0,
+        emptyCompletionRetriesUsed: 0,
         finalizationInterventions: 0,
       },
       {
@@ -482,6 +485,7 @@ describe("executeLocalRun", () => {
         workspaceDiffersFromBaseline: true,
         consecutiveNoProgressTurns: 0,
         consecutiveValidationFailureTurns: 0,
+        emptyCompletionRetriesUsed: 0,
         finalizationInterventions: 0,
       },
       {
@@ -492,6 +496,7 @@ describe("executeLocalRun", () => {
         workspaceDiffersFromBaseline: true,
         consecutiveNoProgressTurns: 2,
         consecutiveValidationFailureTurns: 0,
+        emptyCompletionRetriesUsed: 0,
         finalizationInterventions: 0,
       },
       {
@@ -502,6 +507,7 @@ describe("executeLocalRun", () => {
         workspaceDiffersFromBaseline: true,
         consecutiveNoProgressTurns: 2,
         consecutiveValidationFailureTurns: 0,
+        emptyCompletionRetriesUsed: 0,
         finalizationInterventions: 0,
       },
     ]);

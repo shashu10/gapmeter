@@ -177,6 +177,7 @@ export class RunSession {
       | "workspaceDiffersFromBaseline"
       | "consecutiveNoProgressTurns"
       | "consecutiveValidationFailureTurns"
+      | "emptyCompletionRetriesUsed"
       | "finalizationInterventions"
     > = {},
   ): Promise<KernelEvent<EventPayload<"turn.end">>> {

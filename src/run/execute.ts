@@ -224,6 +224,7 @@ export function resolvedWorkspaceProgressConfig(): WorkspaceProgressConfig {
     validationTurnsAfterMutation: 1,
     validationMaxTokens: 128_000,
     validationFailureRetries: 2,
+    emptyCompletionRetries: 1,
     finalResponseMaxTokens: 128_000,
   };
 }
