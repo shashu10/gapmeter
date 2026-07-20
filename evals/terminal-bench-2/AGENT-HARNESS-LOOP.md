@@ -508,9 +508,9 @@ five-rung ladder and is never pruned.
 
 ```yaml
 schema: 1
-updated_utc: "2026-07-20T18:31:02Z"
-status: needs_fix
-last_completed_step: "The clean maximum-effort Sonnet trial passed the pinned verifier and replayed exactly; promotion remains blocked only because an empty reserved completion response left the agent status aborted."
+updated_utc: "2026-07-20T18:49:13Z"
+status: ready_to_run
+last_completed_step: "A bounded empty-final-response retry was implemented, replay/resume tested, and packaged from a clean commit; no additional billed trial was launched."
 
 session:
   session_id: "e47b09ca-51f6-4387-bfeb-405d176fe9b3"
@@ -561,10 +561,11 @@ latest:
 
 candidate:
   hypothesis: "A provider may end a reserved tool-free completion with only an empty text block after valid signed thinking. Retry one empty reserved completion with explicit non-empty-response feedback before treating it as a terminal harness failure."
-  code_commits: []
-  validation: "The verifier passed the artifact, while trace event 93 records stop_reason=stop with a signed thinking block and an empty text block; deterministic replay reproduces the abort."
+  code_commits:
+    - "02b3346"
+  validation: "133 core tests and 21 Harbor tests pass. Empty-then-text completes, two empties abort once bounded, the retry survives safe resume, final max_tokens cannot reopen tools, and the original 98-event Sonnet trace still replays exactly with zero live calls. Linux x64 sha256 fd1c5d02392360aa369270ff4be3b72258f1abe8e98c22a8ff474cabfc05d453."
 
-next_action: "Implement and locally test one bounded empty-final-response retry. Do not spend another billed trial in this one-trial session; request a fresh approved run before checking the stricter promotion gate."
+next_action: "Request a fresh one-trial approval, rebuild from the then-clean checkpoint if needed, and rerun the same pinned Sonnet config to test reward=1 plus agent_status=completed before promoting rung 1."
 ```
 
 ## Recent experiments — keep at most 10 rows
