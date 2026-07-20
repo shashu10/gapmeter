@@ -4,6 +4,11 @@ This is the copy-paste runbook for Gapmeter's pinned one-task
 Terminal-Bench 2 smoke test. Run every command from the Gapmeter repository
 root—the directory containing `package.json`.
 
+To hand the full run-analyze-fix-promote loop to a fresh coding-agent chat, use
+the [fresh-agent harness assignment](AGENT-HARNESS-LOOP.md). It includes the
+spending boundary, benchmark-integrity rules, progression ladder, and bounded
+rolling checkpoint needed to resume without the previous chat context.
+
 The smoke uses:
 
 - Harbor `0.20.0`;
