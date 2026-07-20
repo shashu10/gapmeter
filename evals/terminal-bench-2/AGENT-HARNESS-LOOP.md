@@ -508,23 +508,23 @@ five-rung ladder and is never pruned.
 
 ```yaml
 schema: 1
-updated_utc: "2026-07-20T17:50:01Z"
+updated_utc: "2026-07-20T18:31:02Z"
 status: needs_fix
-last_completed_step: "One clean v3 validation-recovery trial was analyzed and replayed; recovery worked, exposing a generic pass/fail validation-contract gap."
+last_completed_step: "The clean maximum-effort Sonnet trial passed the pinned verifier and replayed exactly; promotion remains blocked only because an empty reserved completion response left the agent status aborted."
 
 session:
-  session_id: "d6387aa9-a37f-4c00-a87f-6f25756db545"
-  started_utc: "2026-07-20T05:43:28Z"
-  billed_trial_ceiling: 3
-  estimated_ceiling_usd: 0.45
-  billed_trials_used: 3
-  recorded_cost_usd: 0.164204
+  session_id: "e47b09ca-51f6-4387-bfeb-405d176fe9b3"
+  started_utc: "2026-07-20T18:21:50Z"
+  billed_trial_ceiling: 1
+  estimated_ceiling_usd: 1000.00
+  billed_trials_used: 1
+  recorded_cost_usd: 0.888126
 
 rung:
   number: 1
   task: "terminal-bench/regex-log"
   dataset_ref: "terminal-bench/terminal-bench-2@sha256:c6fc2e2382c1dbae99b2d5ecd2f4f4a60c3c01e0d84642d69b4afd92e99d078b"
-  config: "evals/terminal-bench-2/harbor-haiku-smoke.json"
+  config: "evals/terminal-bench-2/harbor-sonnet-success.json"
   oracle_job: "jobs/terminal-bench-2/regex-log-oracle"
   oracle_task_digest: "sha256:72f5f52d6b523a00380cb088fcf0ba83a2e2f7b478fdad6515598ab43584e337"
   previous_same_task_job: "jobs/terminal-bench-2/regex-log-gapmeter-haiku-v3-20260720-114728"
@@ -533,27 +533,26 @@ rung:
 promoted_rungs: []
 
 latest:
-  job: "jobs/terminal-bench-2/regex-log-gapmeter-haiku-v3-20260720-114728"
-  result: "jobs/terminal-bench-2/regex-log-gapmeter-haiku-v3-20260720-114728/gapmeter-tb2-regex-log-haiku-smoke/regex-log__zhFMSmj/result.json"
-  trace: "jobs/terminal-bench-2/regex-log-gapmeter-haiku-v3-20260720-114728/gapmeter-tb2-regex-log-haiku-smoke/regex-log__zhFMSmj/agent/gapmeter/traces/01KY0A8S93TKGWN1TNXDGGHBK0.jsonl"
-  fast_analysis_json: null
-  fast_comparison_txt: null
-  replay_json: null
-  raw_reward: 0
+  job: "jobs/terminal-bench-2/regex-log-gapmeter-sonnet-max-20260720-122109"
+  result: "jobs/terminal-bench-2/regex-log-gapmeter-sonnet-max-20260720-122109/gapmeter-tb2-regex-log-sonnet-success/regex-log__oWDxev6/result.json"
+  trace: "jobs/terminal-bench-2/regex-log-gapmeter-sonnet-max-20260720-122109/gapmeter-tb2-regex-log-sonnet-success/regex-log__oWDxev6/agent/gapmeter/traces/01KY0C6KBD5YQQS0XYNE0NJNNG.jsonl"
+  fast_analysis_json: "jobs/terminal-bench-2/regex-log-gapmeter-sonnet-max-20260720-122109/fast-analysis.json"
+  fast_comparison_txt: "jobs/terminal-bench-2/regex-log-gapmeter-sonnet-max-20260720-122109/fast-comparison.txt"
+  replay_json: "jobs/terminal-bench-2/regex-log-gapmeter-sonnet-max-20260720-122109/replay.json"
+  raw_reward: 1
   exception: null
-  verifier: "0/1"
+  verifier: "1/1"
   agent_status: aborted
   stop_reason: "Model returned no non-whitespace text during the reserved completion turn"
-  turns: "11/16"
-  cost_usd: 0.087311
+  turns: "9/128"
+  cost_usd: 0.888126
   signals:
-    - verifier_failure
     - agent_aborted
     - post_mutation_no_progress
   warnings: []
-  build_commit: "0b1f6f09cd806d06591ad986ceed604627ec7d88"
-  build_tree: "8a263ecfa0c186dab0e9f510331ae39fbfd772fe"
-  binary_sha256: "c51de6a8d31c4a08ca64047f7430d4b0b588eebababd3abbb8443de309795313"
+  build_commit: "d69c9923eb45e08b3de44a790f7233c8ca7534ec"
+  build_tree: "c59748b2df5e09982eff4475b494e5df7a9d6d5d"
+  binary_sha256: "7465a83820f5282fe83f098a7f24ef32d4941911571589adf0b72f655b930da6"
   build_dirty: false
   replay:
     verified: true
@@ -561,11 +560,11 @@ latest:
     live_tool_calls: 0
 
 candidate:
-  hypothesis: "A tool call that exits zero after merely printing mismatched results is counted as successful validation. Require task-derived executable assertions against the exact requested interface and output shape, so a mismatch exits nonzero and enters the bounded repair path."
+  hypothesis: "A provider may end a reserved tool-free completion with only an empty text block after valid signed thinking. Retry one empty reserved completion with explicit non-empty-response feedback before treating it as a terminal harness failure."
   code_commits: []
-  validation: "The v3 trace proves truncated and nonzero validation failures recover correctly; turn 9's print-only check exited zero despite visibly wrong results."
+  validation: "The verifier passed the artifact, while trace event 93 records stop_reason=stop with a signed thinking block and an empty text block; deterministic replay reproduces the abort."
 
-next_action: "Do not spend another billed trial: the three-trial session ceiling is reached. Implement and locally test an assertion-based validation contract, then begin a fresh approved session before rerunning Haiku."
+next_action: "Implement and locally test one bounded empty-final-response retry. Do not spend another billed trial in this one-trial session; request a fresh approved run before checking the stricter promotion gate."
 ```
 
 ## Recent experiments — keep at most 10 rows
@@ -579,3 +578,5 @@ history and retained job directories preserve it.
 | 2026-07-20T05:46:01Z | 1 / `regex-log` | `77b9721` clean | `jobs/terminal-bench-2/regex-log-gapmeter-haiku-v2-20260719-234415` | 0 | none | 5/16 | $0.032892 | missing requested deliverable; auxiliary test only | verified, 0 live calls | deliverable-audit fix landed; rerun |
 | 2026-07-20T05:53:08Z | 1 / `regex-log` | `f8f7767` clean | `jobs/terminal-bench-2/regex-log-gapmeter-haiku-deliverable-audit-20260719-235046` | 0 | none | 6/16 | $0.044001 | requested file present; semantic mismatch | verified, 0 live calls | capability failure; stop before blind retry |
 | 2026-07-20T17:50:01Z | 1 / `regex-log` | `0b1f6f0` clean | `jobs/terminal-bench-2/regex-log-gapmeter-haiku-v3-20260720-114728` | 0 | none | 11/16 | $0.087311 | recovery worked; print-only validation passed visibly wrong output; empty final rejected | verified, 0 live calls | implement assertive validation; session ceiling reached |
+| 2026-07-20T18:01:53Z | 1 / `regex-log` | `eb67b6f` clean | `jobs/terminal-bench-2/regex-log-gapmeter-sonnet-success-20260720-120114` | 0 | `NonZeroAgentExitCodeError` | 1/32 | $0.000000 | non-streaming 32,768-token request lost its socket after 60.6s | n/a | add SSE accumulation before another large-output request |
+| 2026-07-20T18:21:50Z | 1 / `regex-log` | `d69c992` clean | `jobs/terminal-bench-2/regex-log-gapmeter-sonnet-max-20260720-122109` | 1 | none | 9/128 | $0.888126 | verifier pass; streaming stable; empty reserved completion left agent aborted | verified, 0 live calls | working baseline established; add bounded empty-completion retry before promotion |
