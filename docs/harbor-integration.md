@@ -20,7 +20,8 @@ The adapter will:
 1. Upload the appropriate Linux Gapmeter executable and resolved configuration.
 2. Execute the kernel in the container's existing work directory.
 3. Write the native trace and a token/cost summary beneath `/logs/agent`.
-4. Populate Harbor's `AgentContext` from that summary after the run.
+4. Copy the replay evidence into Harbor's collected artifact boundary.
+5. Populate Harbor's `AgentContext` from that summary after the run.
 
 Harbor will:
 
@@ -30,8 +31,30 @@ Harbor will:
 4. Read `/logs/verifier/reward.json` or its `reward.txt` fallback.
 5. Own concurrency, retry/resume, job locks, and raw trial results.
 
-Gapmeter reports ingest each trial's `results.json`, preserving the raw reward
-and deriving a Terminal-Bench pass only when the reward equals `1`.
+Gapmeter reports ingest each trial's singular `result.json`, preserving the raw
+reward and deriving a Terminal-Bench pass only when the numeric reward is
+exactly `1`.
+
+## Retained evidence
+
+The deliberately ignored host jobs directory is Harbor's raw record. A smoke
+job is not considered reproducible unless it retains:
+
+- Harbor's job and trial `result.json` files, including the unmodified reward;
+- Harbor's generated `lock.json` with the resolved task inputs;
+- Gapmeter's JSON summary, native JSONL trace, and content-addressed `blobs/`;
+- the Linux build manifest that identifies and hashes the executable;
+- the container runtime manifest recording the provisioned Python and Git
+  versions; and
+- a Git bundle containing the task workspace checkpoints needed for exact
+  workspace reconstruction, plus initial/final workspace archives for files
+  excluded from Git.
+
+Trace plus blobs is enough for deterministic orchestration replay. The Git
+bundle preserves committed checkpoints, while the initial and final archives
+preserve the exact task workspaces, including ignored files. Artifact files
+may contain task text, model messages, tool output, and source code; do not
+publish them without review.
 
 ## Non-contracts
 

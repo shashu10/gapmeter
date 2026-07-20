@@ -48,7 +48,7 @@ credentials.
 Acceptance: replay performs zero live provider/tool calls and reproduces
 `seq`, `type`, `payload`, `cost`, and `sideEffect` for the full trace.
 
-### G3 — Headless run control (next)
+### G3 — Headless run control (queued after the integration spike)
 
 - Local session API for start, inspect, pause, resume, and branch.
 - Trace-derived status only; no shadow session database.
@@ -59,13 +59,16 @@ Acceptance: replay performs zero live provider/tool calls and reproduces
 Acceptance: a paused run survives process restart, and every state transition
 is represented in the trace.
 
-### G4 — Harbor evaluation bridge
+### G4 — Harbor evaluation bridge (integration spike in progress)
 
 - Linux executable packaging and a Harbor `BaseInstalledAgent` shim.
 - Pinned Terminal-Bench 2 inputs, raw reward preservation, retry/resume, and
   matrix execution.
 - Resolved configuration, prompt rendition, pricing, and dataset locks retained
   with each run.
+- Generic run hardening is complete: task-container runtime provisioning,
+  Git-tree progress tracking, forced direct-write drafts, a text-only completion
+  gate, atomic context compaction, and replay of the recorded policy settings.
 
 Acceptance: one task runs end to end in Harbor and can be replayed locally from
 its retained artifacts.
@@ -82,7 +85,21 @@ and no claim lacks a traceable configuration and dataset identity.
 
 ## Immediate build order
 
-1. Add the G3 headless session boundary without duplicating run state.
-2. Package the Bun entry point for Linux and implement the Harbor shim.
-3. Run one smoke task, replay it, and retain the raw artifacts.
-4. Add the first matrix/report path only after the smoke gate passes.
+The narrow G4 spike deliberately moves ahead of G3. Harbor invokes an installed
+agent directly and does not depend on Gapmeter's future `/runs` endpoint, so a
+one-task evaluation can validate the benchmark boundary without prematurely
+designing the headless session API.
+
+1. [x] Package the Bun entry point for Linux and implement the Harbor shim.
+2. [x] Run the pinned oracle and a diagnostic Gapmeter attempt with one worker.
+   The oracle passed; Gapmeter produced raw reward `0` with no Harbor exception
+   because scratch-only work left the workspace empty.
+3. [x] Implement the generic response: Git-tree progress detection, forced
+   direct-write drafting, completion gating, atomic context compaction, and
+   deterministic recording/replay of those policy decisions.
+4. [ ] Run a fresh paid one-task smoke with the hardened binary, retain its raw
+   reward and bundle, and verify replay with no provider or real tool calls.
+5. [ ] Return to G3 and add the headless session boundary without duplicating
+   run state.
+6. [ ] Add the first matrix/report path only after the one-task smoke gate
+   passes.
