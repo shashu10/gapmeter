@@ -53,6 +53,7 @@ npx bun src/cli.ts doctor
 npx bun src/cli.ts run --workspace ../snake-game --init \
   "Build a playable Snake game using HTML, CSS, and JavaScript."
 npx bun run build:linux
+npx bun run --silent analyze:harbor path/to/harbor/jobs-directory
 npx bun src/cli.ts trace path/to/run.jsonl
 npx bun src/cli.ts replay path/to/run.jsonl --data-dir /tmp/gapmeter-replay
 npx bun src/cli.ts compile-spec spec.yaml --out generated-instructions
@@ -63,9 +64,11 @@ For the low-cost Haiku factorial smoke test, complete Anthropic walkthrough,
 and safety boundaries, see
 [docs/running.md](docs/running.md).
 
-To exercise the first pinned Harbor/Terminal-Bench integration smoke, follow
-[docs/benchmarking.md](docs/benchmarking.md). One task validates the plumbing;
-it is not a benchmark result or a model-performance claim.
+To run and analyze the pinned Harbor/Terminal-Bench smoke, use the
+[copy-paste command cookbook](evals/terminal-bench-2/README.md). The longer
+[benchmarking guide](docs/benchmarking.md) explains its evidence and security
+boundaries. One task validates the plumbing; it is not a benchmark result or a
+model-performance claim.
 
 The checked-in adapter tests use mock HTTP responses and never require provider
 keys. Live credentials are read only from the environment variable named by a

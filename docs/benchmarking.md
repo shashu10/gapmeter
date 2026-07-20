@@ -169,6 +169,35 @@ python3 -m evals.harbor.inspect_result \
   /path/to/harbor/job-or-trial/result.json
 ```
 
+For the normal harness-tuning loop, use the compact failure brief instead. It
+accepts the directory passed to Harbor's `--jobs-dir`, the generated job or
+trial directory, or a `result.json` path:
+
+```sh
+npx --yes bun run --silent analyze:harbor \
+  ./jobs/terminal-bench-2/regex-log-gapmeter-haiku
+```
+
+The default output is intentionally one screen: authoritative reward and
+exception state, the Gapmeter stop reason and accounting, verifier test counts
+and its concise assertion, workspace mutations, orchestration phases,
+no-progress streaks, terminal tool errors, and context compression. It reads
+the structured CTRF verifier report and trace events; it does not print model
+messages, tool arguments, blob bodies, or package-install logs.
+
+Compare a new run with the prior run without manually diffing either trace:
+
+```sh
+npx --yes bun run --silent analyze:harbor \
+  ./jobs/terminal-bench-2/regex-log-gapmeter-haiku-new \
+  --compare ./jobs/terminal-bench-2/regex-log-gapmeter-haiku-old
+```
+
+Add `--json` when feeding the report to another script. A failed verifier is
+reported as data and does not make the inspection command fail. Reserve full
+trace or verifier-output inspection for cases where the brief reports an
+integrity warning, an infrastructure exception, or an unexplained regression.
+
 After extracting the Gapmeter data directory so `traces/` and `blobs/` are
 siblings, replay the retained trace into a fresh local directory:
 
