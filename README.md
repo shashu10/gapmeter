@@ -54,7 +54,8 @@ npx bun src/cli.ts compile-spec spec.yaml --out generated-instructions
 ```
 
 The run command reads provider credentials from environment variables only.
-For the complete Anthropic walkthrough and safety boundaries, see
+For the low-cost Haiku factorial smoke test, complete Anthropic walkthrough,
+and safety boundaries, see
 [docs/running.md](docs/running.md).
 
 The checked-in adapter tests use mock HTTP responses and never require provider

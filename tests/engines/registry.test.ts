@@ -18,19 +18,33 @@ afterEach(async () => {
 });
 
 describe("TOML engine registry", () => {
-  test("loads the checked-in first-slice profiles", async () => {
+  test("loads the checked-in profiles", async () => {
     const profileDirectory = fileURLToPath(
       new URL("../../profiles/", import.meta.url),
     );
     const registry = await EngineRegistry.fromDirectory(profileDirectory);
 
     expect(registry.list().map((profile) => profile.id)).toEqual([
+      "claude-haiku",
       "claude-sonnet",
       "deepseek",
       "glm-5.2",
       "kimi-k2.7",
       "kimi-k3",
     ]);
+    expect(registry.getProfile("claude-haiku")).toMatchObject({
+      model: "claude-haiku-4-5-20251001",
+      apiKeyEnv: "ANTHROPIC_API_KEY",
+      auth: "x-api-key",
+      effectiveContextTokens: 200000,
+      defaultMaxTokens: 4096,
+      pricing: {
+        inputPerMtok: 1,
+        outputPerMtok: 5,
+        cacheReadPerMtok: 0.1,
+        cacheWritePerMtok: 1.25,
+      },
+    });
     expect(registry.getProfile("claude-sonnet").pricing).toEqual({
       inputPerMtok: 2,
       outputPerMtok: 10,

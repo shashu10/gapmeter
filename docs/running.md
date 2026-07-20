@@ -5,7 +5,7 @@ model profile to the five built-in tools, operates inside one dedicated Git
 workspace, checkpoints every completed turn and mutation, and writes a replayable
 trace outside the project.
 
-## Build a Snake game with Claude
+## Set up Anthropic
 
 From the Gapmeter repository, install dependencies and verify the local build:
 
@@ -21,7 +21,41 @@ source file, Git commit, or Gapmeter configuration:
 export ANTHROPIC_API_KEY="your-key-here"
 ```
 
-Then run:
+## Run the tiny Haiku factorial smoke test
+
+This is the cheapest, quickest live check that the model, tool loop, workspace,
+Git checkpoints, and trace all work together:
+
+```sh
+npx --yes bun src/cli.ts run \
+  --engine claude-haiku \
+  --workspace ../factorial-smoke \
+  --init \
+  --max-turns 6 \
+  --max-tokens 1024 \
+  --max-usd 0.05 \
+  "Create factorial.py with a recursive factorial(n) and no dependencies. It must handle 0 and 1, assert that factorial(0) == 1, factorial(1) == 1, and factorial(5) == 120, then print exactly: Factorial of 5 is: 120. Run python3 factorial.py and only finish after it succeeds."
+```
+
+After Gapmeter finishes, verify it yourself:
+
+```sh
+python3 ../factorial-smoke/factorial.py
+```
+
+Expected output:
+
+```text
+Factorial of 5 is: 120
+```
+
+This invokes the live Anthropic API and is billable. The `$0.05` limit is
+checked after each response, so one response can cross it. If Haiku reaches the
+output-token limit, retry with `--max-tokens 2048`.
+
+## Build a Snake game with Claude
+
+For the larger Sonnet test, run:
 
 ```sh
 npx --yes bun src/cli.ts run \
@@ -37,7 +71,7 @@ creates a dedicated Git repository on `main`; Gapmeter refuses to treat a
 populated subdirectory of some larger repository as the workspace.
 
 The default shell policy blocks obvious network commands. A standalone browser
-game needs no downloads, so leave `--allow-network` off.
+game and the factorial test need no downloads, so leave `--allow-network` off.
 
 ## What you will see
 
