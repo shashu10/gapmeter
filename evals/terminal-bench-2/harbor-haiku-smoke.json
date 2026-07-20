@@ -1,0 +1,39 @@
+{
+  "job_name": "gapmeter-tb2-regex-log-haiku-smoke",
+  "jobs_dir": "jobs/terminal-bench-2/regex-log-gapmeter-haiku",
+  "n_attempts": 1,
+  "n_concurrent_trials": 1,
+  "retry": {
+    "max_retries": 0
+  },
+  "environment": {
+    "type": "docker",
+    "delete": true
+  },
+  "agents": [
+    {
+      "import_path": "evals.harbor.agent:GapmeterAgent",
+      "model_name": "anthropic/claude-haiku-4-5-20251001",
+      "kwargs": {
+        "engine_id": "claude-haiku",
+        "max_turns": 16,
+        "max_tokens": 4096,
+        "max_usd": 0.15,
+        "allow_network": false
+      },
+      "env": {
+        "ANTHROPIC_API_KEY": "${ANTHROPIC_API_KEY}"
+      }
+    }
+  ],
+  "datasets": [
+    {
+      "name": "terminal-bench/terminal-bench-2",
+      "ref": "sha256:c6fc2e2382c1dbae99b2d5ecd2f4f4a60c3c01e0d84642d69b4afd92e99d078b",
+      "task_names": [
+        "terminal-bench/regex-log"
+      ],
+      "n_tasks": 1
+    }
+  ]
+}

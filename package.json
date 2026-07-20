@@ -22,6 +22,10 @@
     "gapmeter": "./src/cli.ts"
   },
   "scripts": {
+    "build:linux": "bun scripts/build-linux.ts",
+    "verify:linux": "bun scripts/build-linux.ts --verify-only",
+    "test:harbor": "uv run --python 3.13 --with harbor==0.20.0 python -m unittest discover -s evals/harbor -p 'test_*.py'",
+    "validate:harbor": "uv run --python 3.13 --with harbor==0.20.0 bash scripts/validate-harbor.sh",
     "test": "bun test",
     "typecheck": "tsc --noEmit",
     "check": "bun run typecheck && bun test"

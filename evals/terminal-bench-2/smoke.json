@@ -1,0 +1,50 @@
+{
+  "schemaVersion": 1,
+  "name": "terminal-bench-2-integration-smoke",
+  "purpose": "integration-plumbing",
+  "benchmarkClaim": false,
+  "harbor": {
+    "version": "0.20.0",
+    "dataset": "terminal-bench/terminal-bench-2@1",
+    "datasetDigest": "sha256:c6fc2e2382c1dbae99b2d5ecd2f4f4a60c3c01e0d84642d69b4afd92e99d078b"
+  },
+  "agent": {
+    "profile": "claude-haiku",
+    "model": "anthropic/claude-haiku-4-5-20251001",
+    "importPath": "evals.harbor.agent:GapmeterAgent",
+    "maxTurns": 16,
+    "maxTokens": 4096,
+    "maxUsd": 0.15,
+    "allowNetwork": false
+  },
+  "execution": {
+    "attemptsPerTask": 1,
+    "concurrentTrials": 1,
+    "maxRetries": 0,
+    "jobConfig": "evals/terminal-bench-2/harbor-haiku-smoke.json",
+    "oracleJobsDirectory": "jobs/terminal-bench-2/regex-log-oracle",
+    "agentJobsDirectory": "jobs/terminal-bench-2/regex-log-gapmeter-haiku"
+  },
+  "tasks": [
+    "terminal-bench/regex-log"
+  ],
+  "scoring": {
+    "preserveRawReward": true,
+    "passExpression": "reward === 1"
+  },
+  "requiredArtifacts": [
+    "result.json",
+    "lock.json",
+    "summary.json",
+    "run-status.json",
+    "stderr.log",
+    "profile.toml",
+    "gapmeter/traces/*.jsonl",
+    "gapmeter/blobs/",
+    "build-manifest.json",
+    "runtime.json",
+    "workspace.bundle",
+    "workspace-initial.tar.gz",
+    "workspace-final.tar.gz"
+  ]
+}
