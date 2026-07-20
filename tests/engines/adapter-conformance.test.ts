@@ -20,6 +20,7 @@ describe("engine adapter conformance", () => {
       model: "model-a",
       baseUrl: "https://anthropic.test",
       apiKey: "secret-a",
+      stream: false,
       fetch: async () => Response.json({
         content: [
           { type: "text", text: "Inspecting." },
@@ -94,6 +95,7 @@ describe("engine adapter conformance", () => {
       model: "model-a",
       baseUrl: "https://anthropic.test",
       apiKey: "secret-a",
+      stream: false,
       fetch: async () => Response.json({
         content: [{ type: "text", text: "Done" }],
         stop_reason: "end_turn",

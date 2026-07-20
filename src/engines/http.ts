@@ -7,6 +7,21 @@ import type { EngineAuth, FetchLike } from "./types.ts";
 
 const MAX_ERROR_BODY_CHARS = 2_048;
 
+export interface ServerSentEvent {
+  event?: string;
+  data: string;
+}
+
+interface JsonPostOptions {
+  engineId: string;
+  endpoint: string;
+  body: unknown;
+  headers: Headers;
+  fetch: FetchLike;
+  signal?: AbortSignal;
+  secrets?: ReadonlyArray<string | undefined>;
+}
+
 export interface AuthOptions {
   type: EngineAuth;
   apiKey?: string;
@@ -66,15 +81,26 @@ export function makeHeaders(
   return headers;
 }
 
-export async function fetchJson(options: {
-  engineId: string;
-  endpoint: string;
-  body: unknown;
-  headers: Headers;
-  fetch: FetchLike;
-  signal?: AbortSignal;
-  secrets?: ReadonlyArray<string | undefined>;
-}): Promise<unknown> {
+function transportError(
+  options: JsonPostOptions,
+  safeEndpoint: string,
+  error: unknown,
+): EngineTransportError {
+  const detail = error instanceof Error ? `: ${error.message}` : "";
+  return new EngineTransportError(
+    options.engineId,
+    safeEndpoint,
+    redactSecrets(
+      `Engine ${options.engineId} could not reach ${safeEndpoint}${detail}`,
+      options.secrets ?? [],
+    ),
+  );
+}
+
+async function postJson(options: JsonPostOptions): Promise<{
+  response: Response;
+  safeEndpoint: string;
+}> {
   const safeEndpoint = publicEndpoint(options.endpoint);
   let response: Response;
 
@@ -86,31 +112,92 @@ export async function fetchJson(options: {
       signal: options.signal,
     });
   } catch (error) {
-    const detail = error instanceof Error ? `: ${error.message}` : "";
-    throw new EngineTransportError(
-      options.engineId,
-      safeEndpoint,
-      redactSecrets(
-        `Engine ${options.engineId} could not reach ${safeEndpoint}${detail}`,
-        options.secrets ?? [],
-      ),
-    );
+    throw transportError(options, safeEndpoint, error);
   }
 
-  const responseText = await response.text();
-  if (!response.ok) {
-    const snippet = redactSecrets(
-      responseText.slice(0, MAX_ERROR_BODY_CHARS).trim(),
-      options.secrets ?? [],
-    );
-    throw new EngineHttpError({
-      engineId: options.engineId,
-      status: response.status,
-      statusText: response.statusText,
-      endpoint: safeEndpoint,
-      responseBody: snippet || undefined,
-    });
+  return { response, safeEndpoint };
+}
+
+async function readResponseText(
+  options: JsonPostOptions,
+  response: Response,
+  safeEndpoint: string,
+): Promise<string> {
+  try {
+    return await response.text();
+  } catch (error) {
+    throw transportError(options, safeEndpoint, error);
   }
+}
+
+async function assertHttpOk(
+  options: JsonPostOptions,
+  response: Response,
+  safeEndpoint: string,
+): Promise<void> {
+  if (response.ok) return;
+
+  const responseText = await readResponseText(options, response, safeEndpoint);
+  const snippet = redactSecrets(
+    responseText.slice(0, MAX_ERROR_BODY_CHARS).trim(),
+    options.secrets ?? [],
+  );
+  throw new EngineHttpError({
+    engineId: options.engineId,
+    status: response.status,
+    statusText: response.statusText,
+    endpoint: safeEndpoint,
+    responseBody: snippet || undefined,
+  });
+}
+
+function parseServerSentEvent(frame: string): ServerSentEvent | undefined {
+  let event: string | undefined;
+  const data: string[] = [];
+  const normalized = frame.replace(/^\uFEFF/, "");
+
+  for (const line of normalized.split(/\r\n|\r|\n/)) {
+    if (line === "" || line.startsWith(":")) continue;
+    const colon = line.indexOf(":");
+    const field = colon === -1 ? line : line.slice(0, colon);
+    let value = colon === -1 ? "" : line.slice(colon + 1);
+    if (value.startsWith(" ")) value = value.slice(1);
+
+    if (field === "event") event = value;
+    if (field === "data") data.push(value);
+  }
+
+  if (data.length === 0) return undefined;
+  return {
+    ...(event === undefined ? {} : { event }),
+    data: data.join("\n"),
+  };
+}
+
+function nextEventFrame(buffer: string): {
+  frame: string;
+  rest: string;
+} | undefined {
+  const boundary = /(?:\r\n|\r|\n)(?:\r\n|\r|\n)/.exec(buffer);
+  if (!boundary || boundary.index === undefined) return undefined;
+  return {
+    frame: buffer.slice(0, boundary.index),
+    rest: buffer.slice(boundary.index + boundary[0].length),
+  };
+}
+
+export async function fetchJson(options: {
+  engineId: string;
+  endpoint: string;
+  body: unknown;
+  headers: Headers;
+  fetch: FetchLike;
+  signal?: AbortSignal;
+  secrets?: ReadonlyArray<string | undefined>;
+}): Promise<unknown> {
+  const { response, safeEndpoint } = await postJson(options);
+  await assertHttpOk(options, response, safeEndpoint);
+  const responseText = await readResponseText(options, response, safeEndpoint);
 
   try {
     return JSON.parse(responseText) as unknown;
@@ -119,6 +206,83 @@ export async function fetchJson(options: {
       options.engineId,
       `Engine ${options.engineId} returned a non-JSON response from ${safeEndpoint}`,
     );
+  }
+}
+
+/**
+ * POST JSON and decode a server-sent event response incrementally. Reading the
+ * body as it arrives prevents long model requests from looking like idle HTTP
+ * connections to an intermediary. Network failures after response headers are
+ * normalized to the same transport error used by `fetchJson`.
+ */
+export async function* fetchServerSentEvents(
+  options: JsonPostOptions,
+): AsyncGenerator<ServerSentEvent> {
+  const { response, safeEndpoint } = await postJson(options);
+  await assertHttpOk(options, response, safeEndpoint);
+
+  // Some Anthropic-compatible endpoints ignore `stream: true` and return the
+  // ordinary JSON envelope. Surface that as one internal response event so the
+  // adapter can retain compatibility without buffering a real SSE response.
+  const contentType = response.headers.get("content-type")?.toLowerCase();
+  if (contentType?.includes("application/json")) {
+    yield {
+      event: "response",
+      data: await readResponseText(options, response, safeEndpoint),
+    };
+    return;
+  }
+
+  if (!response.body) {
+    throw new EngineResponseError(
+      options.engineId,
+      `Engine ${options.engineId} returned an empty event stream from ${safeEndpoint}`,
+    );
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let completed = false;
+
+  try {
+    while (true) {
+      let result: { done: boolean; value?: Uint8Array };
+      try {
+        result = await reader.read();
+      } catch (error) {
+        throw transportError(options, safeEndpoint, error);
+      }
+
+      if (result.done) {
+        completed = true;
+        break;
+      }
+      if (result.value) buffer += decoder.decode(result.value, { stream: true });
+
+      while (true) {
+        const next = nextEventFrame(buffer);
+        if (!next) break;
+        buffer = next.rest;
+        const event = parseServerSentEvent(next.frame);
+        if (event) yield event;
+      }
+    }
+
+    buffer += decoder.decode();
+    if (buffer.trim() !== "") {
+      const event = parseServerSentEvent(buffer);
+      if (event) yield event;
+    }
+  } finally {
+    if (!completed) {
+      try {
+        await reader.cancel();
+      } catch {
+        // Preserve the protocol/transport error that caused early termination.
+      }
+    }
+    reader.releaseLock();
   }
 }
 
