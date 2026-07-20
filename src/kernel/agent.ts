@@ -19,6 +19,7 @@ import {
 } from "../tools/types.ts";
 import { createToolIntentKey, ToolIntentLedger } from "../policies/tool.ts";
 import {
+  WORKSPACE_PROGRESS_STRATEGY,
   WorkspaceProgressOrchestrationPolicy,
   type WorkspaceProgressConfig,
 } from "../policies/orchestration.ts";
@@ -74,6 +75,12 @@ export const RESPONSE_ONLY_TOOL_CALL_REASON =
 export const FINAL_RESPONSE_RESERVED_STOP_REASON = "final_response_reserved";
 export const FINAL_RESPONSE_RESERVED_FEEDBACK =
   "Harness reserved a separate response-only completion turn. Give the concise final result now; tools will be disabled.";
+export const EMPTY_COMPLETION_RESPONSE_STOP_REASON = "empty_completion_response";
+export const EMPTY_COMPLETION_RESPONSE_REASON =
+  "Model returned no non-whitespace text during the reserved completion turn";
+export const TRUNCATED_VALIDATION_RESPONSE_STOP_REASON = "truncated_validation_response";
+export const TRUNCATED_VALIDATION_RESPONSE_FEEDBACK =
+  "Harness preserved the validation allowance because the response ended at max_tokens before producing a complete tool call. Retry with one compact, schema-valid tool call and no exploratory preamble.";
 
 /** Internal replay-safe marker for an engine request that ended by cancellation. */
 export class AgentAbortError extends Error {
@@ -101,6 +108,7 @@ interface InitialAgentState {
   progress: {
     workspaceDiffersFromBaseline: boolean;
     consecutiveNoProgressTurns: number;
+    consecutiveValidationFailureTurns: number;
     finalizationInterventions: number;
   };
   terminal?: {
@@ -113,7 +121,11 @@ interface InitialAgentState {
 
 type TurnProgress = Pick<
   EventPayload<"turn.end">,
-  "workspaceChanged" | "workspaceDiffersFromBaseline" | "consecutiveNoProgressTurns" | "finalizationInterventions"
+  | "workspaceChanged"
+  | "workspaceDiffersFromBaseline"
+  | "consecutiveNoProgressTurns"
+  | "consecutiveValidationFailureTurns"
+  | "finalizationInterventions"
 >;
 
 interface ToolExecutionOutcome {
@@ -180,6 +192,20 @@ function assistantMessage(response: ChatResponse): Msg {
     parts.push({ type: "tool_call", callId: call.callId, name: call.name, argsJson: call.argsJson });
   }
   return { role: "assistant", content: parts };
+}
+
+function nonEmptyResponseText(response: ChatResponse): string | undefined {
+  if (response.text?.trim()) return response.text;
+  const content = response.assistantMessage?.content;
+  if (typeof content === "string") return content.trim() ? content : undefined;
+  if (Array.isArray(content)) {
+    const text = content
+      .filter((part): part is Extract<MsgPart, { type: "text" }> => part.type === "text")
+      .map((part) => part.text)
+      .join("");
+    return text.trim() ? text : undefined;
+  }
+  return undefined;
 }
 
 async function storedText(session: RunSession, content: StoredContent | undefined): Promise<string | undefined> {
@@ -259,6 +285,7 @@ async function reconstructAgentState(
   let terminal: InitialAgentState["terminal"];
   let workspaceDiffersFromBaseline = false;
   let consecutiveNoProgressTurns = 0;
+  let consecutiveValidationFailureTurns = 0;
   let finalizationInterventions = 0;
 
   for (const event of events) {
@@ -343,6 +370,8 @@ async function reconstructAgentState(
         toolResults = [];
         workspaceDiffersFromBaseline = payload.workspaceDiffersFromBaseline ?? workspaceDiffersFromBaseline;
         consecutiveNoProgressTurns = payload.consecutiveNoProgressTurns ?? consecutiveNoProgressTurns;
+        consecutiveValidationFailureTurns = payload.consecutiveValidationFailureTurns
+          ?? consecutiveValidationFailureTurns;
         finalizationInterventions = payload.finalizationInterventions ?? finalizationInterventions;
         if (modelError !== undefined) {
           terminal = {
@@ -366,11 +395,20 @@ async function reconstructAgentState(
         } else if (payload.stopReason === FINAL_RESPONSE_RESERVED_STOP_REASON) {
           messages.push({ role: "user", content: FINAL_RESPONSE_RESERVED_FEEDBACK });
           terminal = undefined;
+        } else if (payload.stopReason === TRUNCATED_VALIDATION_RESPONSE_STOP_REASON) {
+          messages.push({ role: "user", content: TRUNCATED_VALIDATION_RESPONSE_FEEDBACK });
+          terminal = undefined;
         } else if (payload.stopReason === RESPONSE_ONLY_TOOL_CALL_STOP_REASON) {
           terminal = {
             status: "aborted",
             turns: payload.turn,
             reason: RESPONSE_ONLY_TOOL_CALL_REASON,
+          };
+        } else if (payload.stopReason === EMPTY_COMPLETION_RESPONSE_STOP_REASON) {
+          terminal = {
+            status: "aborted",
+            turns: payload.turn,
+            reason: EMPTY_COMPLETION_RESPONSE_REASON,
           };
         } else if (responseSeen && payload.toolCalls === 0) {
           terminal = {
@@ -392,6 +430,7 @@ async function reconstructAgentState(
     progress: {
       workspaceDiffersFromBaseline,
       consecutiveNoProgressTurns,
+      consecutiveValidationFailureTurns,
       finalizationInterventions,
     },
     ...(terminal === undefined ? {} : { terminal }),
@@ -462,6 +501,7 @@ export class AgentRunner {
           progress: {
             workspaceDiffersFromBaseline: false,
             consecutiveNoProgressTurns: 0,
+            consecutiveValidationFailureTurns: 0,
             finalizationInterventions: 0,
           },
         };
@@ -470,7 +510,16 @@ export class AgentRunner {
       ? undefined
       : new WorkspaceProgressOrchestrationPolicy(this.#options.orchestration);
     let consecutiveNoProgressTurns = initial.progress.consecutiveNoProgressTurns;
+    let consecutiveValidationFailureTurns = initial.progress.consecutiveValidationFailureTurns;
     let finalizationInterventions = initial.progress.finalizationInterventions;
+    const recordsValidationFailures = this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY;
+    const currentProgress = (workspaceChanged: boolean): TurnProgress => ({
+      workspaceChanged,
+      workspaceDiffersFromBaseline,
+      consecutiveNoProgressTurns,
+      ...(recordsValidationFailures ? { consecutiveValidationFailureTurns } : {}),
+      finalizationInterventions,
+    });
     const recordedTrees = trace
       .filter((event) => event.type === "run.checkpoint")
       .map((event) => (event.payload as EventPayload<"run.checkpoint">).gitTree)
@@ -513,6 +562,7 @@ export class AgentRunner {
               runUsd,
               ...(maxUsd === undefined ? {} : { maxUsd }),
               consecutiveNoProgressTurns,
+              consecutiveValidationFailureTurns,
               finalizationInterventions,
               workspaceDiffersFromBaseline,
               baseMaxTokens: params.maxTokens,
@@ -636,6 +686,19 @@ export class AgentRunner {
                         deferTextCompletionToFinalResponse:
                           orchestration.deferTextCompletionToFinalResponse,
                       }),
+                  ...(orchestration.validationFailureRetriesRemaining === undefined
+                    ? {}
+                    : {
+                        consecutiveValidationFailureTurns,
+                        validationFailureRetriesRemaining:
+                          orchestration.validationFailureRetriesRemaining,
+                        preserveValidationOnToolFailure:
+                          orchestration.preserveValidationOnToolFailure ?? false,
+                        rejectTruncatedToolCalls:
+                          orchestration.rejectTruncatedToolCalls ?? false,
+                        requireNonEmptyTextCompletion:
+                          orchestration.requireNonEmptyTextCompletion ?? false,
+                      }),
                 },
               }),
         },
@@ -662,7 +725,7 @@ export class AgentRunner {
           runUsd,
           orchestrationPolicy === undefined
             ? undefined
-            : { workspaceChanged: false, workspaceDiffersFromBaseline, consecutiveNoProgressTurns, finalizationInterventions },
+            : currentProgress(false),
         );
         await session.end(aborted ? "aborted" : "failed", message);
         return { runId: session.id, status: aborted ? "aborted" : "failed", turns: turn };
@@ -692,7 +755,7 @@ export class AgentRunner {
           runUsd,
           orchestrationPolicy === undefined
             ? undefined
-            : { workspaceChanged: false, workspaceDiffersFromBaseline, consecutiveNoProgressTurns, finalizationInterventions },
+            : currentProgress(false),
         );
         await session.end("aborted", reason);
         return { runId: session.id, status: "aborted", turns: turn };
@@ -707,12 +770,7 @@ export class AgentRunner {
           0,
           turnUsd,
           runUsd,
-          {
-            workspaceChanged: false,
-            workspaceDiffersFromBaseline,
-            consecutiveNoProgressTurns,
-            finalizationInterventions,
-          },
+          currentProgress(false),
         );
         await session.end("aborted", RESPONSE_ONLY_TOOL_CALL_REASON);
         return {
@@ -724,6 +782,22 @@ export class AgentRunner {
       }
       if (calls.length === 0) {
         if (response.stopReason === "max_tokens") {
+          if (
+            workspaceDiffersFromBaseline
+            && orchestration?.preserveValidationOnToolFailure === true
+          ) {
+            consecutiveValidationFailureTurns += 1;
+            messages.push({ role: "user", content: TRUNCATED_VALIDATION_RESPONSE_FEEDBACK });
+            await this.#endTurn(
+              turn,
+              TRUNCATED_VALIDATION_RESPONSE_STOP_REASON,
+              0,
+              turnUsd,
+              runUsd,
+              currentProgress(false),
+            );
+            continue;
+          }
           await this.#endTurn(
             turn,
             response.stopReason,
@@ -732,7 +806,7 @@ export class AgentRunner {
             runUsd,
             orchestrationPolicy === undefined
               ? undefined
-              : { workspaceChanged: false, workspaceDiffersFromBaseline, consecutiveNoProgressTurns, finalizationInterventions },
+              : currentProgress(false),
           );
           await session.end("aborted", OUTPUT_LIMIT_REASON);
           return { runId: session.id, status: "aborted", turns: turn, text: response.text };
@@ -747,7 +821,7 @@ export class AgentRunner {
             0,
             turnUsd,
             runUsd,
-            { workspaceChanged: false, workspaceDiffersFromBaseline, consecutiveNoProgressTurns, finalizationInterventions },
+            currentProgress(false),
           );
           continue;
         }
@@ -756,6 +830,7 @@ export class AgentRunner {
             1,
             (orchestration.validationTurnsRemaining ?? 0) + 1,
           );
+          if (recordsValidationFailures) consecutiveValidationFailureTurns = 0;
           messages.push({ role: "user", content: FINAL_RESPONSE_RESERVED_FEEDBACK });
           await this.#endTurn(
             turn,
@@ -763,14 +838,25 @@ export class AgentRunner {
             0,
             turnUsd,
             runUsd,
-            {
-              workspaceChanged: false,
-              workspaceDiffersFromBaseline,
-              consecutiveNoProgressTurns,
-              finalizationInterventions,
-            },
+            currentProgress(false),
           );
           continue;
+        }
+        const completionText = nonEmptyResponseText(response);
+        if (
+          orchestration?.requireNonEmptyTextCompletion === true
+          && completionText === undefined
+        ) {
+          await this.#endTurn(
+            turn,
+            EMPTY_COMPLETION_RESPONSE_STOP_REASON,
+            0,
+            turnUsd,
+            runUsd,
+            currentProgress(false),
+          );
+          await session.end("aborted", EMPTY_COMPLETION_RESPONSE_REASON);
+          return { runId: session.id, status: "aborted", turns: turn };
         }
         await this.#endTurn(
           turn,
@@ -780,17 +866,28 @@ export class AgentRunner {
           runUsd,
           orchestrationPolicy === undefined
             ? undefined
-            : { workspaceChanged: false, workspaceDiffersFromBaseline, consecutiveNoProgressTurns, finalizationInterventions },
+            : currentProgress(false),
         );
         await session.end("completed");
-        return { runId: session.id, status: "completed", turns: turn, text: response.text };
+        return {
+          runId: session.id,
+          status: "completed",
+          turns: turn,
+          text: orchestration?.requireNonEmptyTextCompletion === true ? completionText : response.text,
+        };
       }
 
       const toolResults: MsgPart[] = [];
       let workspaceChangedThisTurn = false;
+      let successfulToolCallsThisTurn = 0;
+      let failedToolCallsThisTurn = 0;
+      const rejectTruncatedCalls = orchestration?.rejectTruncatedToolCalls === true
+        && response.stopReason === "max_tokens";
       for (const call of calls) {
-        const result = await this.#executeTool(call, turnStart.seq);
+        const result = await this.#executeTool(call, turnStart.seq, rejectTruncatedCalls);
         workspaceChangedThisTurn ||= result.workspaceChanged;
+        if (result.isError) failedToolCallsThisTurn += 1;
+        else successfulToolCallsThisTurn += 1;
         if (result.gitTree !== undefined) currentTree = result.gitTree;
         toolResults.push({
           type: "tool_result",
@@ -802,7 +899,19 @@ export class AgentRunner {
       workspaceDiffersFromBaseline = baselineTree !== undefined && currentTree !== undefined
         ? baselineTree !== currentTree
         : workspaceDiffersFromBaseline || workspaceChangedThisTurn;
-      consecutiveNoProgressTurns = workspaceChangedThisTurn ? 0 : consecutiveNoProgressTurns + 1;
+      const failedValidationTurn = workspaceDiffersFromBaseline
+        && orchestration?.preserveValidationOnToolFailure === true
+        && failedToolCallsThisTurn > 0
+        && successfulToolCallsThisTurn === 0;
+      if (workspaceChangedThisTurn) {
+        consecutiveNoProgressTurns = 0;
+        consecutiveValidationFailureTurns = 0;
+      } else if (failedValidationTurn) {
+        consecutiveValidationFailureTurns += 1;
+      } else {
+        consecutiveNoProgressTurns += 1;
+        consecutiveValidationFailureTurns = 0;
+      }
       if (workspaceDiffersFromBaseline) finalizationInterventions = 0;
       else if (orchestration?.countsAsFinalizationIntervention === true) finalizationInterventions += 1;
       messages.push({ role: "user", content: toolResults });
@@ -814,12 +923,7 @@ export class AgentRunner {
         runUsd,
         orchestrationPolicy === undefined
           ? undefined
-          : {
-              workspaceChanged: workspaceChangedThisTurn,
-              workspaceDiffersFromBaseline,
-              consecutiveNoProgressTurns,
-              finalizationInterventions,
-            },
+          : currentProgress(workspaceChangedThisTurn),
       );
     }
 
@@ -853,6 +957,7 @@ export class AgentRunner {
   async #executeTool(
     call: { name: string; argsJson: string; callId: string },
     planStepId: number,
+    rejectTruncated = false,
   ): Promise<ToolExecutionOutcome> {
     const { session } = this.#options;
     const definition = this.#definitions.get(call.name);
@@ -883,6 +988,17 @@ export class AgentRunner {
           })
         : toToolExecutionError(error);
     }
+    if (rejectTruncated) {
+      validationError = new ToolExecutionError(
+        `Refused to execute ${call.name} because the model response ended at max_tokens`,
+        {
+          failureClass: "schema",
+          code: "TRUNCATED_MODEL_TOOL_CALL",
+          retriable: true,
+          hint: "Retry with one compact, complete tool call before adding explanatory text.",
+        },
+      );
+    }
 
     const intentKey = createToolIntentKey(
       call.name,
@@ -890,7 +1006,9 @@ export class AgentRunner {
       planStepId,
     );
     const sideEffect = definition?.sideEffect ?? "none";
-    const prior = sideEffect === "none" ? undefined : this.#ledger.find(session.id, intentKey)?.result;
+    const prior = rejectTruncated || sideEffect === "none"
+      ? undefined
+      : this.#ledger.find(session.id, intentKey)?.result;
 
     if (prior !== undefined) {
       await session.bus.emit({
@@ -907,7 +1025,7 @@ export class AgentRunner {
     }
 
     let beforeCheckpoint: Checkpoint | undefined;
-    if (this.#options.checkpointManager !== undefined && sideEffect !== "none") {
+    if (!rejectTruncated && this.#options.checkpointManager !== undefined && sideEffect !== "none") {
       beforeCheckpoint = await session.checkpoint(this.#options.checkpointManager);
     }
 

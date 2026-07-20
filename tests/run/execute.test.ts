@@ -311,7 +311,7 @@ describe("executeLocalRun", () => {
         charsPerToken: 3.6,
       },
       orchestration: {
-        strategy: "git_tree_validation_finalization_v2",
+        strategy: "git_tree_validation_recovery_finalization_v3",
         completionRequiresWorkspaceChange: true,
         draftAfterNoProgressTurns: 2,
         draftAtUsdPct: 0.25,
@@ -319,8 +319,10 @@ describe("executeLocalRun", () => {
         reserveTurns: 3,
         maxFinalizationInterventions: 3,
         draftMaxTokens: 2048,
-        finalizeMaxTokens: 1024,
+        finalizeMaxTokens: 2048,
         validationTurnsAfterMutation: 1,
+        validationMaxTokens: 2048,
+        validationFailureRetries: 2,
         finalResponseMaxTokens: 512,
       },
     });
@@ -459,6 +461,7 @@ describe("executeLocalRun", () => {
         workspaceChanged: false,
         workspaceDiffersFromBaseline: false,
         consecutiveNoProgressTurns: 1,
+        consecutiveValidationFailureTurns: 0,
         finalizationInterventions: 0,
       },
       {
@@ -468,6 +471,7 @@ describe("executeLocalRun", () => {
         workspaceChanged: false,
         workspaceDiffersFromBaseline: false,
         consecutiveNoProgressTurns: 2,
+        consecutiveValidationFailureTurns: 0,
         finalizationInterventions: 0,
       },
       {
@@ -477,6 +481,7 @@ describe("executeLocalRun", () => {
         workspaceChanged: true,
         workspaceDiffersFromBaseline: true,
         consecutiveNoProgressTurns: 0,
+        consecutiveValidationFailureTurns: 0,
         finalizationInterventions: 0,
       },
       {
@@ -486,6 +491,7 @@ describe("executeLocalRun", () => {
         workspaceChanged: false,
         workspaceDiffersFromBaseline: true,
         consecutiveNoProgressTurns: 2,
+        consecutiveValidationFailureTurns: 0,
         finalizationInterventions: 0,
       },
       {
@@ -495,6 +501,7 @@ describe("executeLocalRun", () => {
         workspaceChanged: false,
         workspaceDiffersFromBaseline: true,
         consecutiveNoProgressTurns: 2,
+        consecutiveValidationFailureTurns: 0,
         finalizationInterventions: 0,
       },
     ]);

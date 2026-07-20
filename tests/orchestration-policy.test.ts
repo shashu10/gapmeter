@@ -6,6 +6,8 @@ import { z } from "zod";
 import type { ChatRequest, ChatResponse, Engine } from "../src/engines/types.ts";
 import {
   AgentRunner,
+  EMPTY_COMPLETION_RESPONSE_REASON,
+  EMPTY_COMPLETION_RESPONSE_STOP_REASON,
   FINAL_RESPONSE_RESERVED_STOP_REASON,
   RESPONSE_ONLY_TOOL_CALL_REASON,
   RESPONSE_ONLY_TOOL_CALL_STOP_REASON,
@@ -18,6 +20,7 @@ import { RunSession } from "../src/kernel/run.ts";
 import { readTraceFile, semanticEvent } from "../src/kernel/trace.ts";
 import {
   LEGACY_WORKSPACE_PROGRESS_STRATEGY,
+  VALIDATION_FINALIZATION_V2_STRATEGY,
   WORKSPACE_PROGRESS_STRATEGY,
   WorkspaceProgressOrchestrationPolicy,
   type OrchestrationPolicyContext,
@@ -48,7 +51,7 @@ function turnEnds(events: readonly KernelEvent[]): EventPayload<"turn.end">[] {
 
 function v2Config(overrides: Partial<WorkspaceProgressConfig> = {}): WorkspaceProgressConfig {
   return {
-    strategy: WORKSPACE_PROGRESS_STRATEGY,
+    strategy: VALIDATION_FINALIZATION_V2_STRATEGY,
     completionRequiresWorkspaceChange: true,
     draftAfterNoProgressTurns: 2,
     draftAtUsdPct: 1,
@@ -63,6 +66,16 @@ function v2Config(overrides: Partial<WorkspaceProgressConfig> = {}): WorkspacePr
   };
 }
 
+function v3Config(overrides: Partial<WorkspaceProgressConfig> = {}): WorkspaceProgressConfig {
+  return {
+    ...v2Config(),
+    strategy: WORKSPACE_PROGRESS_STRATEGY,
+    validationMaxTokens: 128,
+    validationFailureRetries: 2,
+    ...overrides,
+  };
+}
+
 function policyContext(overrides: Partial<OrchestrationPolicyContext> = {}): OrchestrationPolicyContext {
   return {
     turn: 2,
@@ -70,6 +83,7 @@ function policyContext(overrides: Partial<OrchestrationPolicyContext> = {}): Orc
     runUsd: 0,
     maxUsd: 1,
     consecutiveNoProgressTurns: 0,
+    consecutiveValidationFailureTurns: 0,
     finalizationInterventions: 0,
     workspaceDiffersFromBaseline: true,
     baseMaxTokens: 1_000,
@@ -95,6 +109,14 @@ describe("workspace-progress orchestration policy", () => {
       ...v2Config(),
       finalResponseMaxTokens: 0,
     })).toThrow("finalResponseMaxTokens must be a positive integer for v2");
+    expect(() => new WorkspaceProgressOrchestrationPolicy({
+      ...v3Config(),
+      validationMaxTokens: undefined,
+    })).toThrow("validationMaxTokens must be a positive integer for v3");
+    expect(() => new WorkspaceProgressOrchestrationPolicy({
+      ...v3Config(),
+      validationFailureRetries: -1,
+    })).toThrow("validationFailureRetries must be a non-negative integer for v3");
 
     expect(() => new WorkspaceProgressOrchestrationPolicy({
       strategy: LEGACY_WORKSPACE_PROGRESS_STRATEGY,
@@ -163,7 +185,7 @@ describe("workspace-progress orchestration policy", () => {
   });
 
   test("audits requested deliverables before accepting an auxiliary workspace change", () => {
-    const policy = new WorkspaceProgressOrchestrationPolicy(v2Config());
+    const policy = new WorkspaceProgressOrchestrationPolicy(v3Config());
 
     const validate = policy.decide(
       policyContext({ consecutiveNoProgressTurns: 0 }),
@@ -277,6 +299,42 @@ describe("workspace-progress orchestration policy", () => {
       countsAsFinalizationIntervention: true,
     });
   });
+
+  test("v3 retries failed validation without consuming its success allowance", () => {
+    const policy = new WorkspaceProgressOrchestrationPolicy(v3Config());
+    const retry = policy.decide(policyContext({
+      consecutiveNoProgressTurns: 0,
+      consecutiveValidationFailureTurns: 1,
+    }), EMPTY_TRACE_READER);
+
+    expect(retry).toMatchObject({
+      action: "continue",
+      phase: "validate",
+      reason: "validation_failure_retry",
+      requestMaxTokens: 128,
+      toolChoice: "required",
+      toolMode: "validation_required",
+      validationTurnsRemaining: 1,
+      validationFailureRetriesRemaining: 2,
+      preserveValidationOnToolFailure: true,
+      rejectTruncatedToolCalls: true,
+      requireNonEmptyTextCompletion: false,
+    });
+    expect(retry.control).toContain("prior validation produced no successful tool result");
+
+    const exhausted = policy.decide(policyContext({
+      consecutiveNoProgressTurns: 0,
+      consecutiveValidationFailureTurns: 3,
+    }), EMPTY_TRACE_READER);
+    expect(exhausted).toMatchObject({
+      action: "halt",
+      phase: "validate",
+      reason: "validation_failure_exhausted",
+      validationTurnsRemaining: 1,
+      validationFailureRetriesRemaining: 0,
+    });
+    expect(exhausted.haltReason).toContain("3 consecutive turns");
+  });
 });
 
 describe("workspace-progress orchestration", () => {
@@ -366,7 +424,7 @@ describe("workspace-progress orchestration", () => {
         charsPerToken: 3.6,
       },
       orchestration: {
-        strategy: WORKSPACE_PROGRESS_STRATEGY,
+        strategy: VALIDATION_FINALIZATION_V2_STRATEGY,
         completionRequiresWorkspaceChange: true,
         draftAfterNoProgressTurns: 2,
         draftAtUsdPct: 1,
@@ -833,5 +891,305 @@ describe("workspace-progress orchestration", () => {
       status: "aborted",
       reason: RESPONSE_ONLY_TOOL_CALL_REASON,
     });
+  });
+
+  test("v3 quarantines a truncated validation call, repairs it, and replays exactly", async () => {
+    const dataDirectory = await temporaryDirectory("gapmeter-validation-repair-data-");
+    const replayDataDirectory = await temporaryDirectory("gapmeter-validation-repair-replay-");
+    const workspace = await temporaryDirectory("gapmeter-validation-repair-workspace-");
+    const requests: ChatRequest[] = [];
+    let engineCalls = 0;
+    let liveToolCalls = 0;
+    let validationExecutions = 0;
+    const engine: Engine = {
+      id: "validation-repair-script",
+      model: "validation-repair-script-1",
+      async chat(request): Promise<ChatResponse> {
+        requests.push(structuredClone(request));
+        engineCalls += 1;
+        if (engineCalls === 1 || engineCalls === 3) {
+          return {
+            toolCalls: [{
+              name: "write_file",
+              argsJson: JSON.stringify({
+                path: "answer.txt",
+                content: engineCalls === 1 ? "draft\n" : "corrected\n",
+              }),
+              callId: `write-${engineCalls}`,
+            }],
+            usage: { inputTokens: 10, outputTokens: 3 },
+            stopReason: "tool_use",
+            raw: { turn: engineCalls },
+          };
+        }
+        if (engineCalls === 2) {
+          return {
+            toolCalls: [{
+              name: "validate",
+              argsJson: '{"command":"must not execute"}',
+              callId: "truncated-validation",
+            }],
+            usage: { inputTokens: 10, outputTokens: 128 },
+            stopReason: "max_tokens",
+            raw: { turn: engineCalls },
+          };
+        }
+        if (engineCalls === 4) {
+          return {
+            toolCalls: [{
+              name: "validate",
+              argsJson: '{"command":"check corrected answer"}',
+              callId: "successful-validation",
+            }],
+            usage: { inputTokens: 10, outputTokens: 3 },
+            stopReason: "tool_use",
+            raw: { turn: engineCalls },
+          };
+        }
+        return {
+          text: engineCalls === 5 ? "Ready to report." : "Created and validated answer.txt.",
+          usage: { inputTokens: 10, outputTokens: 4 },
+          stopReason: "end_turn",
+          raw: { turn: engineCalls },
+        };
+      },
+    };
+    const validateTool = defineTool({
+      name: "validate",
+      description: "Run a bounded validation.",
+      sideEffect: "none",
+      progressRole: "none",
+      inputSchema: z.object({ command: z.string() }).strict(),
+      execute: async () => {
+        liveToolCalls += 1;
+        validationExecutions += 1;
+        return { output: "validation passed" };
+      },
+    });
+    const writeTool = defineTool({
+      name: "write_file",
+      description: "Write a persistent workspace file.",
+      sideEffect: "workspace",
+      progressRole: "direct_workspace_write",
+      inputSchema: z.object({ path: z.string(), content: z.string() }).strict(),
+      execute: async (input, context) => {
+        liveToolCalls += 1;
+        await writeFile(join(context.workspace, input.path), input.content, "utf8");
+        return { output: `Wrote ${input.path}` };
+      },
+    });
+    const orchestration = v3Config();
+    const session = await RunSession.create({
+      dataDirectory,
+      instruction: "Create and validate answer.txt.",
+      engine: engine.id,
+      model: engine.model,
+      workspace,
+      resolvedConfig: {
+        params: { maxTokens: 1_000 },
+        limits: { maxTurns: 6 },
+        orchestration,
+      },
+    });
+
+    const run = await new AgentRunner({
+      session,
+      engine,
+      tools: [validateTool, writeTool],
+      workspace,
+      system: "Create and validate the requested workspace deliverable.",
+      instruction: "Create and validate answer.txt.",
+      params: { maxTokens: 1_000 },
+      maxTurns: 6,
+      orchestration,
+    }).run();
+
+    expect(run).toEqual({
+      runId: session.id,
+      status: "completed",
+      turns: 6,
+      text: "Created and validated answer.txt.",
+    });
+    expect(engineCalls).toBe(6);
+    expect(liveToolCalls).toBe(3);
+    expect(validationExecutions).toBe(1);
+    expect(await readFile(join(workspace, "answer.txt"), "utf8")).toBe("corrected\n");
+    expect(requests[1]?.params).toMatchObject({ maxTokens: 128, toolChoice: "required" });
+    expect(requests[2]?.params).toMatchObject({ maxTokens: 128, toolChoice: "required" });
+    expect(requests[5]?.tools).toEqual([]);
+    expect(requests[5]?.params).toMatchObject({ maxTokens: 64, toolChoice: "none" });
+
+    const events = await readTraceFile(session.writer.path);
+    const modelRequests = events.filter(
+      (event): event is KernelEvent<EventPayload<"model.request">> => event.type === "model.request",
+    );
+    expect(modelRequests.map((event) => event.payload.orchestration?.phase)).toEqual([
+      "work",
+      "validate",
+      "validate",
+      "validate",
+      "finalize",
+      "final_response",
+    ]);
+    expect(modelRequests[2]?.payload.orchestration).toMatchObject({
+      reason: "validation_failure_retry",
+      consecutiveNoProgressTurns: 0,
+      consecutiveValidationFailureTurns: 1,
+      validationFailureRetriesRemaining: 2,
+    });
+    const errors = events.filter(
+      (event): event is KernelEvent<EventPayload<"tool.error">> => event.type === "tool.error",
+    );
+    expect(errors).toHaveLength(1);
+    expect(errors[0]?.payload).toMatchObject({
+      callId: "truncated-validation",
+      code: "TRUNCATED_MODEL_TOOL_CALL",
+      retriable: true,
+    });
+    expect(turnEnds(events).map((event) => ({
+      noProgress: event.consecutiveNoProgressTurns,
+      validationFailures: event.consecutiveValidationFailureTurns,
+    }))).toEqual([
+      { noProgress: 0, validationFailures: 0 },
+      { noProgress: 0, validationFailures: 1 },
+      { noProgress: 0, validationFailures: 0 },
+      { noProgress: 1, validationFailures: 0 },
+      { noProgress: 2, validationFailures: 0 },
+      { noProgress: 2, validationFailures: 0 },
+    ]);
+
+    const replay = await replayDeterministically({
+      sourceTracePath: session.writer.path,
+      targetDataDirectory: replayDataDirectory,
+      tools: [validateTool, writeTool],
+    });
+    expect(replay.run).toMatchObject({
+      status: run.status,
+      turns: run.turns,
+      text: run.text,
+    });
+    expect(engineCalls).toBe(6);
+    expect(liveToolCalls).toBe(3);
+    expect(validationExecutions).toBe(1);
+    expect((await readTraceFile(replay.tracePath)).map(semanticEvent)).toEqual(events.map(semanticEvent));
+  });
+
+  test("v3 rejects and replays an empty reserved completion response", async () => {
+    const dataDirectory = await temporaryDirectory("gapmeter-empty-completion-data-");
+    const replayDataDirectory = await temporaryDirectory("gapmeter-empty-completion-replay-");
+    const workspace = await temporaryDirectory("gapmeter-empty-completion-workspace-");
+    let engineCalls = 0;
+    let liveToolCalls = 0;
+    const engine: Engine = {
+      id: "empty-completion-script",
+      model: "empty-completion-script-1",
+      async chat(): Promise<ChatResponse> {
+        engineCalls += 1;
+        if (engineCalls === 1) {
+          return {
+            toolCalls: [{
+              name: "write_file",
+              argsJson: '{"path":"answer.txt","content":"done\\n"}',
+              callId: "write-answer",
+            }],
+            usage: { inputTokens: 10, outputTokens: 3 },
+            stopReason: "tool_use",
+            raw: { turn: engineCalls },
+          };
+        }
+        if (engineCalls === 2) {
+          return {
+            toolCalls: [{ name: "inspect", argsJson: "{}", callId: "inspect-answer" }],
+            usage: { inputTokens: 10, outputTokens: 2 },
+            stopReason: "tool_use",
+            raw: { turn: engineCalls },
+          };
+        }
+        if (engineCalls === 3) {
+          return {
+            text: "Ready.",
+            usage: { inputTokens: 10, outputTokens: 2 },
+            stopReason: "end_turn",
+            raw: { turn: engineCalls },
+          };
+        }
+        return {
+          assistantMessage: { role: "assistant", content: [] },
+          usage: { inputTokens: 10, outputTokens: 1 },
+          stopReason: "end_turn",
+          raw: { turn: engineCalls },
+        };
+      },
+    };
+    const inspectTool = defineTool({
+      name: "inspect",
+      description: "Inspect the deliverable.",
+      sideEffect: "none",
+      progressRole: "none",
+      inputSchema: z.object({}).strict(),
+      execute: async () => {
+        liveToolCalls += 1;
+        return { output: "looks good" };
+      },
+    });
+    const writeTool = defineTool({
+      name: "write_file",
+      description: "Write a persistent workspace file.",
+      sideEffect: "workspace",
+      progressRole: "direct_workspace_write",
+      inputSchema: z.object({ path: z.string(), content: z.string() }).strict(),
+      execute: async (input, context) => {
+        liveToolCalls += 1;
+        await writeFile(join(context.workspace, input.path), input.content, "utf8");
+        return { output: `Wrote ${input.path}` };
+      },
+    });
+    const orchestration = v3Config();
+    const session = await RunSession.create({
+      dataDirectory,
+      instruction: "Create answer.txt.",
+      engine: engine.id,
+      model: engine.model,
+      workspace,
+      resolvedConfig: {
+        params: { maxTokens: 1_000 },
+        limits: { maxTurns: 6 },
+        orchestration,
+      },
+    });
+    const run = await new AgentRunner({
+      session,
+      engine,
+      tools: [inspectTool, writeTool],
+      workspace,
+      system: "Create the requested workspace deliverable.",
+      instruction: "Create answer.txt.",
+      params: { maxTokens: 1_000 },
+      maxTurns: 6,
+      orchestration,
+    }).run();
+
+    expect(run).toMatchObject({ status: "aborted", turns: 4 });
+    expect(engineCalls).toBe(4);
+    expect(liveToolCalls).toBe(2);
+    const events = await readTraceFile(session.writer.path);
+    expect(turnEnds(events).at(-1)?.stopReason).toBe(EMPTY_COMPLETION_RESPONSE_STOP_REASON);
+    const runEnds = events.filter(
+      (event): event is KernelEvent<EventPayload<"run.end">> => event.type === "run.end",
+    );
+    expect(runEnds.at(-1)?.payload).toEqual({
+      status: "aborted",
+      reason: EMPTY_COMPLETION_RESPONSE_REASON,
+    });
+
+    const replay = await replayDeterministically({
+      sourceTracePath: session.writer.path,
+      targetDataDirectory: replayDataDirectory,
+      tools: [inspectTool, writeTool],
+    });
+    expect(replay.run).toMatchObject({ status: "aborted", turns: 4 });
+    expect(engineCalls).toBe(4);
+    expect(liveToolCalls).toBe(2);
+    expect((await readTraceFile(replay.tracePath)).map(semanticEvent)).toEqual(events.map(semanticEvent));
   });
 });

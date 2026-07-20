@@ -220,8 +220,10 @@ export function resolvedWorkspaceProgressConfig(): WorkspaceProgressConfig {
     reserveTurns: 3,
     maxFinalizationInterventions: 3,
     draftMaxTokens: 2_048,
-    finalizeMaxTokens: 1_024,
+    finalizeMaxTokens: 2_048,
     validationTurnsAfterMutation: 1,
+    validationMaxTokens: 2_048,
+    validationFailureRetries: 2,
     finalResponseMaxTokens: 512,
   };
 }

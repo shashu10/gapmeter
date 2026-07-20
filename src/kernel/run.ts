@@ -173,7 +173,11 @@ export class RunSession {
     toolCalls: number,
     progress: Pick<
       EventPayload<"turn.end">,
-      "workspaceChanged" | "workspaceDiffersFromBaseline" | "consecutiveNoProgressTurns" | "finalizationInterventions"
+      | "workspaceChanged"
+      | "workspaceDiffersFromBaseline"
+      | "consecutiveNoProgressTurns"
+      | "consecutiveValidationFailureTurns"
+      | "finalizationInterventions"
     > = {},
   ): Promise<KernelEvent<EventPayload<"turn.end">>> {
     return this.bus.emit({ type: "turn.end", payload: { turn, stopReason, toolCalls, ...progress } });

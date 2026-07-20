@@ -116,6 +116,7 @@ export const PayloadSchemas = {
     workspaceChanged: z.boolean().optional(),
     workspaceDiffersFromBaseline: z.boolean().optional(),
     consecutiveNoProgressTurns: z.number().int().nonnegative().optional(),
+    consecutiveValidationFailureTurns: z.number().int().nonnegative().optional(),
     finalizationInterventions: z.number().int().nonnegative().optional(),
   }),
   "model.request": additiveObject({

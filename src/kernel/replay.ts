@@ -6,6 +6,7 @@ import {
 } from "./context-assembly.ts";
 import {
   LEGACY_WORKSPACE_PROGRESS_STRATEGY,
+  VALIDATION_FINALIZATION_V2_STRATEGY,
   WORKSPACE_PROGRESS_STRATEGY,
   type WorkspaceProgressConfig,
 } from "../policies/orchestration.ts";
@@ -223,6 +224,7 @@ function recordedOrchestrationConfig(
   const value = recordValue(resolvedConfig.orchestration);
   return (
     value?.strategy === WORKSPACE_PROGRESS_STRATEGY
+    || value?.strategy === VALIDATION_FINALIZATION_V2_STRATEGY
     || value?.strategy === LEGACY_WORKSPACE_PROGRESS_STRATEGY
   )
     ? value as unknown as WorkspaceProgressConfig
