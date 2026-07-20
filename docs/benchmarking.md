@@ -25,6 +25,9 @@ Harbor configuration lives in
   `anthropic/claude-haiku-4-5-20251001`.
 - Sixteen turns, 4,096 maximum output tokens per response, a `$0.15` estimated
   run-cost cap, no retries, and Gapmeter's network tool allowance disabled.
+- Default orchestration `git_tree_validation_finalization_v2`, with one bounded
+  validation request after the latest workspace mutation and a 512-token,
+  tool-free final-response reserve.
 
 Do not silently move this smoke to a newer Harbor or dataset revision. Change
 the metadata file and this runbook together, retain the new lock, and review the
@@ -229,18 +232,40 @@ verifier assigned zero because `/app/regex.txt` did not exist.
 
 That run exposed a general failure mode: an agent can spend its bounded run on
 scratch-only investigation without producing a persistent deliverable. The
-fix is deliberately task-agnostic and does not contain the `regex-log` answer,
-its expected filename, or benchmark-specific verifier knowledge:
+first workspace-progress policy fixed that failure, but the next paid trial
+showed a second generic problem: after creating a draft, the agent could keep
+making successful no-change probes, exhaust the turn reserve, and use its final
+response to request another tool instead of finishing. Orchestration v2 handles
+both failures without containing the `regex-log` answer, its expected filename,
+or benchmark-specific verifier knowledge:
 
 - Gapmeter takes a baseline Git checkpoint and records each checkpoint's Git
   tree fingerprint. A successful tool call counts as progress only when the
   workspace tree actually changes; tool success and model prose are not treated
   as proof of a deliverable.
+- The default system prompt requires the agent to derive an acceptance checklist
+  from every explicit task requirement and validate each item against the final
+  workspace. It calls for relevant positive, negative, and boundary cases and
+  both relative orders whenever the task does not constrain order.
 - After two consecutive no-progress turns or 25% of the USD budget, the default
   orchestration policy enters `draft_required`. If the tree still matches the
   baseline, it offers a direct-write tool and requires the model to create the
-  smallest viable requested deliverable. At 70% of budget or within the final
-  three turns, it switches to bounded finalization with smaller output limits.
+  smallest viable requested deliverable. A forced draft takes precedence over a
+  response-only reserve when no persistent artifact exists.
+- Once the tree changes, `git_tree_validation_finalization_v2` treats the latest
+  mutation as the validation boundary. The default
+  `validationTurnsAfterMutation: 1` permits one bounded validation request or
+  inspection. The following finalization request may apply only a known critical
+  correction, not open another exploratory branch; a correction is a new
+  mutation and therefore resets the one-request validation allowance.
+- After bounded validation and correction/finalization are consumed, or on the
+  literal last turn when an artifact exists, the policy enters `final_response`.
+  It offers an empty tool list, sets tool choice to `none`, caps the response at
+  `finalResponseMaxTokens: 512`, and asks only for a concise completion summary.
+  Text returned early during `validate` or `finalize` is deferred to this
+  separate response-only request. A provider tool call—or a tool-call stop
+  signal with no parsed call—at this boundary is a controlled abort, not an
+  executable tool request or a successful completion.
 - A text-only completion is rejected while the Git tree still matches the
   baseline. The model receives explicit corrective feedback; three unsuccessful
   finalization interventions cause a controlled halt instead of unbounded
@@ -258,11 +283,18 @@ its expected filename, or benchmark-specific verifier knowledge:
 The resolved context and orchestration strategies, thresholds, and limits are
 stored in `run.start.resolvedConfig`. Git tree fingerprints, per-turn progress,
 context evictions, compactions, and per-request orchestration decisions are also
-trace events. Offline replay reloads the recorded configuration, reproduces the
-same decisions and semantic events, and still makes no provider or real tool
-calls.
+trace events. V2 requests additionally record the phase, tool mode, remaining
+validation allowance, and whether the final response is reserved.
+
+Offline replay always reloads the recorded strategy; it does not substitute the
+current default. A trace recorded with `git_tree_finalization_v1` runs through
+the exact legacy policy branch and omits v2-only decision fields, preserving
+semantic event equality. A v2 trace replays the validation and response-reserve
+decisions above. Replaying a v1 trace proves that historical run is reproducible;
+it does not retrofit or measure v2 behavior. Measuring v2 requires a fresh
+Harbor trial, while replay itself still makes no provider or real tool calls.
 
 These safeguards have automated local coverage, but no paid Harbor trial has
-been run after this hardening yet. Therefore the diagnostic raw reward remains
-`0`, and G4 must not be described as passing until a fresh trial and its offline
-replay are inspected.
+been run with orchestration v2 yet. Therefore the latest diagnostic raw reward
+remains `0`, and G4 must not be described as passing until a fresh v2 trial and
+its offline replay are inspected.
