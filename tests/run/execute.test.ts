@@ -318,12 +318,12 @@ describe("executeLocalRun", () => {
         finalizeAtUsdPct: 0.7,
         reserveTurns: 3,
         maxFinalizationInterventions: 3,
-        draftMaxTokens: 2048,
-        finalizeMaxTokens: 2048,
+        draftMaxTokens: 8192,
+        finalizeMaxTokens: 8192,
         validationTurnsAfterMutation: 1,
-        validationMaxTokens: 2048,
+        validationMaxTokens: 8192,
         validationFailureRetries: 2,
-        finalResponseMaxTokens: 512,
+        finalResponseMaxTokens: 8192,
       },
     });
     for (const event of events) {
@@ -433,7 +433,7 @@ describe("executeLocalRun", () => {
     expect(engine?.requests).toHaveLength(5);
     expect(engine?.requests[2]?.tools.map((tool) => tool.name)).toEqual(["write_file"]);
     expect(engine?.requests[2]?.params).toEqual({
-      maxTokens: 2048,
+      maxTokens: 4096,
       temperature: 0,
       toolChoice: { name: "write_file" },
     });
@@ -447,7 +447,7 @@ describe("executeLocalRun", () => {
       reason: "no_progress",
       workspaceDiffersFromBaseline: false,
       consecutiveNoProgressTurns: 2,
-      requestMaxTokens: 2048,
+      requestMaxTokens: 4096,
       toolChoice: { name: "write_file" },
     });
     const turns = events

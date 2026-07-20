@@ -14,6 +14,8 @@ export const LOCAL_RUN_GUIDANCE = [
   "Before finishing, derive an acceptance checklist from every explicit task requirement and validate every item against the final workspace.",
   "For each checklist item, test relevant positive, negative, and boundary cases, including start, end, empty, minimum, and maximum when applicable.",
   "When the task does not constrain the relative order of two required elements, test both orders.",
+  "Exercise the exact interface named by the task and assert exact expected values, types, shapes, and ordering; a script that only prints observations is not validation.",
+  "Make validation commands exit nonzero whenever any acceptance assertion fails, and treat every mismatch as unfinished work.",
   "Keep scratch files inside the workspace and invoke installed programs by name through PATH instead of probing absolute system paths.",
   "If a command is unavailable, choose another installed tool or continue by reasoning instead of repeating equivalent failed probes.",
   "Do not claim completion until you have inspected or tested the result.",

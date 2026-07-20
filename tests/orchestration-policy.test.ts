@@ -197,6 +197,8 @@ describe("workspace-progress orchestration policy", () => {
     expect(validate.control).toContain(
       "Scratch files, self-authored tests, and other auxiliary artifacts do not satisfy a deliverable requirement.",
     );
+    expect(validate.control).toContain("exact expected values, types, shapes, and ordering");
+    expect(validate.control).toContain("script that only prints observations does not count");
 
     const finalize = policy.decide(
       policyContext({ consecutiveNoProgressTurns: 1 }),

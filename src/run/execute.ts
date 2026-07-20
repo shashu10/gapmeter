@@ -219,12 +219,12 @@ export function resolvedWorkspaceProgressConfig(): WorkspaceProgressConfig {
     finalizeAtUsdPct: 0.7,
     reserveTurns: 3,
     maxFinalizationInterventions: 3,
-    draftMaxTokens: 2_048,
-    finalizeMaxTokens: 2_048,
+    draftMaxTokens: 8_192,
+    finalizeMaxTokens: 8_192,
     validationTurnsAfterMutation: 1,
-    validationMaxTokens: 2_048,
+    validationMaxTokens: 8_192,
     validationFailureRetries: 2,
-    finalResponseMaxTokens: 512,
+    finalResponseMaxTokens: 8_192,
   };
 }
 
