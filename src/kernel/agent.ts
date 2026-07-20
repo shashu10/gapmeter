@@ -18,9 +18,19 @@ import {
   type ToolExecutionContext,
 } from "../tools/types.ts";
 import { createToolIntentKey, ToolIntentLedger } from "../policies/tool.ts";
+import {
+  WorkspaceProgressOrchestrationPolicy,
+  type WorkspaceProgressConfig,
+} from "../policies/orchestration.ts";
+import { EMPTY_TRACE_READER } from "../policies/types.ts";
 import { canonicalJson } from "./canonical.ts";
+import {
+  appendHarnessControl,
+  assembleModelContext,
+  type AgentContextConfig,
+} from "./context-assembly.ts";
 import type { Cost, EventPayload, KernelEvent, MessageRef, StoredContent } from "./events.ts";
-import type { CheckpointProvider } from "./checkpoint.ts";
+import type { Checkpoint, CheckpointProvider } from "./checkpoint.ts";
 import type { RunSession } from "./run.ts";
 import { readTraceFile } from "./trace.ts";
 
@@ -36,6 +46,8 @@ export interface AgentRunnerOptions {
   costForResponse?: (response: ChatResponse) => Cost;
   maxTurns?: number;
   maxUsd?: number;
+  context?: AgentContextConfig;
+  orchestration?: WorkspaceProgressConfig;
   allowNetwork?: boolean;
   /** Replay hook for traces that crossed a crash boundary before accounting was appended. */
   shouldEmitBudgetTick?: () => boolean;
@@ -53,6 +65,9 @@ export interface AgentRunResult {
 export const SIGNAL_ABORT_REASON = "Run aborted by signal";
 export const OUTPUT_LIMIT_REASON = "Model stopped at its output-token limit before completing the task";
 const RUN_COST_LIMIT_STOP_REASON = "budget_exceeded";
+export const WORKSPACE_PROGRESS_REQUIRED_STOP_REASON = "workspace_progress_required";
+export const WORKSPACE_PROGRESS_REQUIRED_FEEDBACK =
+  "Harness rejected completion because no persistent workspace change exists. Create or update the requested deliverable in the workspace before finishing.";
 
 /** Internal replay-safe marker for an engine request that ended by cancellation. */
 export class AgentAbortError extends Error {
@@ -77,12 +92,29 @@ interface InitialAgentState {
   messages: Msg[];
   firstTurn: number;
   ledger: LedgerSeed[];
+  progress: {
+    workspaceDiffersFromBaseline: boolean;
+    consecutiveNoProgressTurns: number;
+    finalizationInterventions: number;
+  };
   terminal?: {
     status: "completed" | "failed" | "aborted";
     turns: number;
     reason?: string;
     text?: string;
   };
+}
+
+type TurnProgress = Pick<
+  EventPayload<"turn.end">,
+  "workspaceChanged" | "workspaceDiffersFromBaseline" | "consecutiveNoProgressTurns" | "finalizationInterventions"
+>;
+
+interface ToolExecutionOutcome {
+  output: string;
+  isError: boolean;
+  workspaceChanged: boolean;
+  gitTree?: string;
 }
 
 function compactRecord(value: Record<string, unknown>): Record<string, unknown> {
@@ -149,6 +181,47 @@ async function storedText(session: RunSession, content: StoredContent | undefine
   return session.blobs.getText(content);
 }
 
+interface ToolErrorContent {
+  message: string;
+  code?: string;
+  hint?: string;
+  output?: string;
+}
+
+function optionalNonEmpty(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+function modelVisibleToolError(error: ToolErrorContent): string {
+  const code = optionalNonEmpty(error.code);
+  const lines = [code === undefined ? error.message : `Error [${code}]: ${error.message}`];
+  if (error.output !== undefined) lines.push(`Output:\n${error.output}`);
+  const hint = optionalNonEmpty(error.hint);
+  if (hint !== undefined) lines.push(`Hint: ${hint}`);
+  return lines.join("\n");
+}
+
+async function toolErrorPayload(
+  session: RunSession,
+  callId: string,
+  failure: ToolExecutionError,
+): Promise<EventPayload<"tool.error">> {
+  const code = optionalNonEmpty(failure.code);
+  const hint = optionalNonEmpty(failure.hint);
+  const output = failure.output === undefined ? undefined : await session.blobs.storeText(failure.output);
+  return {
+    callId,
+    ok: false,
+    failureClass: failure.failureClass,
+    message: failure.message,
+    ...(code === undefined ? {} : { code }),
+    ...(hint === undefined ? {} : { hint }),
+    ...(output === undefined ? {} : { output }),
+    retriable: failure.retriable,
+    attempt: 1,
+  };
+}
+
 function parseStoredMessage(text: string): Msg {
   const value = JSON.parse(text) as unknown;
   if (typeof value !== "object" || value === null || !("role" in value) || !("content" in value)) {
@@ -178,6 +251,9 @@ async function reconstructAgentState(
   let responseStopReason: string | undefined;
   let modelError: EventPayload<"model.error"> | undefined;
   let terminal: InitialAgentState["terminal"];
+  let workspaceDiffersFromBaseline = false;
+  let consecutiveNoProgressTurns = 0;
+  let finalizationInterventions = 0;
 
   for (const event of events) {
     switch (event.type) {
@@ -227,7 +303,17 @@ async function reconstructAgentState(
       }
       case "tool.error": {
         const payload = event.payload as EventPayload<"tool.error">;
-        toolResults.push({ type: "tool_result", callId: payload.callId, content: payload.message, isError: true });
+        toolResults.push({
+          type: "tool_result",
+          callId: payload.callId,
+          content: modelVisibleToolError({
+            message: payload.message,
+            code: payload.code,
+            hint: payload.hint,
+            output: await storedText(session, payload.output),
+          }),
+          isError: true,
+        });
         break;
       }
       case "model.error":
@@ -249,6 +335,9 @@ async function reconstructAgentState(
         lastTurn = Math.max(lastTurn, payload.turn);
         if (toolResults.length > 0) messages.push({ role: "user", content: toolResults });
         toolResults = [];
+        workspaceDiffersFromBaseline = payload.workspaceDiffersFromBaseline ?? workspaceDiffersFromBaseline;
+        consecutiveNoProgressTurns = payload.consecutiveNoProgressTurns ?? consecutiveNoProgressTurns;
+        finalizationInterventions = payload.finalizationInterventions ?? finalizationInterventions;
         if (modelError !== undefined) {
           terminal = {
             status: modelError.aborted === true ? "aborted" : "failed",
@@ -265,6 +354,9 @@ async function reconstructAgentState(
             turns: payload.turn,
             reason: reason ?? "Run cost limit exceeded before requested tools were executed",
           };
+        } else if (payload.stopReason === WORKSPACE_PROGRESS_REQUIRED_STOP_REASON) {
+          messages.push({ role: "user", content: WORKSPACE_PROGRESS_REQUIRED_FEEDBACK });
+          terminal = undefined;
         } else if (responseSeen && payload.toolCalls === 0) {
           terminal = {
             status: responseStopReason === "max_tokens" ? "aborted" : "completed",
@@ -278,7 +370,17 @@ async function reconstructAgentState(
     }
   }
 
-  return { messages, firstTurn: lastTurn + 1, ledger, ...(terminal === undefined ? {} : { terminal }) };
+  return {
+    messages,
+    firstTurn: lastTurn + 1,
+    ledger,
+    progress: {
+      workspaceDiffersFromBaseline,
+      consecutiveNoProgressTurns,
+      finalizationInterventions,
+    },
+    ...(terminal === undefined ? {} : { terminal }),
+  };
 }
 
 function durationFromMetadata(metadata: Readonly<Record<string, unknown>> | undefined, measured: number): number {
@@ -336,10 +438,33 @@ export class AgentRunner {
       0,
     );
     const resumed = trace.at(-1)?.type === "run.resume";
-    const initial = resumed
+    const initial: InitialAgentState = resumed
       ? await reconstructAgentState(session, trace, this.#options.instruction)
-      : { messages: [{ role: "user", content: this.#options.instruction }] satisfies Msg[], firstTurn: 1, ledger: [] };
+      : {
+          messages: [{ role: "user", content: this.#options.instruction }],
+          firstTurn: 1,
+          ledger: [],
+          progress: {
+            workspaceDiffersFromBaseline: false,
+            consecutiveNoProgressTurns: 0,
+            finalizationInterventions: 0,
+          },
+        };
     const messages = initial.messages;
+    const orchestrationPolicy = this.#options.orchestration === undefined
+      ? undefined
+      : new WorkspaceProgressOrchestrationPolicy(this.#options.orchestration);
+    let consecutiveNoProgressTurns = initial.progress.consecutiveNoProgressTurns;
+    let finalizationInterventions = initial.progress.finalizationInterventions;
+    const recordedTrees = trace
+      .filter((event) => event.type === "run.checkpoint")
+      .map((event) => (event.payload as EventPayload<"run.checkpoint">).gitTree)
+      .filter((tree): tree is string => tree !== undefined);
+    let baselineTree = recordedTrees[0];
+    let currentTree = recordedTrees.at(-1);
+    let workspaceDiffersFromBaseline = baselineTree !== undefined && currentTree !== undefined
+      ? baselineTree !== currentTree
+      : initial.progress.workspaceDiffersFromBaseline;
     for (const seed of initial.ledger) this.#ledger.record(session.id, seed.intentKey, seed.result);
     if (initial.terminal !== undefined) {
       await session.end(initial.terminal.status, initial.terminal.reason);
@@ -351,30 +476,147 @@ export class AgentRunner {
       };
     }
 
+    if (!resumed && orchestrationPolicy !== undefined && this.#options.checkpointManager !== undefined) {
+      const baseline = await session.checkpoint(this.#options.checkpointManager);
+      baselineTree = baseline.gitTree;
+      currentTree = baseline.gitTree;
+      workspaceDiffersFromBaseline = false;
+    }
+
     for (let turn = initial.firstTurn; turn <= maxTurns; turn += 1) {
       if (this.#options.signal?.aborted) {
         await session.end("aborted", SIGNAL_ABORT_REASON);
         return { runId: session.id, status: "aborted", turns: turn - 1 };
       }
 
+      const orchestration = orchestrationPolicy === undefined
+        ? undefined
+        : await orchestrationPolicy.decide(
+            {
+              turn,
+              maxTurns,
+              runUsd,
+              ...(maxUsd === undefined ? {} : { maxUsd }),
+              consecutiveNoProgressTurns,
+              finalizationInterventions,
+              workspaceDiffersFromBaseline,
+              baseMaxTokens: params.maxTokens,
+              tools: this.#options.tools.map((tool) => ({
+                name: tool.name,
+                progressRole: tool.progressRole
+                  ?? (tool.sideEffect === "workspace" ? "possible_workspace_write" : "none"),
+              })),
+            },
+            EMPTY_TRACE_READER,
+          );
+      if (orchestration?.action === "halt") {
+        const reason = orchestration.haltReason ?? "Workspace progress policy halted the run";
+        await session.end("aborted", reason);
+        return { runId: session.id, status: "aborted", turns: turn - 1 };
+      }
+
       const turnStart = await session.startTurn(turn);
+      const contextConfig = this.#options.context;
+      const context = contextConfig === undefined
+        ? undefined
+        : await assembleModelContext({
+            messages,
+            system: this.#options.system,
+            requestTurn: turn,
+            config: contextConfig,
+          });
+      if (context !== undefined && contextConfig !== undefined) {
+        for (const eviction of context.evictions) {
+          await session.bus.emit({
+            type: "context.evicted",
+            payload: {
+              source: eviction.source,
+              bytes: eviction.bytesRemoved,
+              id: eviction.id,
+              reason: eviction.reason,
+              beforeTokens: eviction.beforeTokens,
+              afterTokens: eviction.afterTokens,
+            },
+          });
+        }
+        if (context.afterBytes < context.beforeBytes) {
+          await session.bus.emit({
+            type: "context.compacted",
+            payload: { beforeBytes: context.beforeBytes, afterBytes: context.afterBytes },
+          });
+        }
+        const controlTokens = orchestration === undefined
+          ? 0
+          : Math.ceil(orchestration.control.length / contextConfig.charsPerToken);
+        await session.bus.emit({
+          type: "context.assembled",
+          payload: {
+            ledger: {
+              ...context.ledger,
+              system: context.ledger.system + controlTokens,
+            },
+            totalTokens: context.totalTokens + controlTokens,
+            budgetTokens: contextConfig.budgetTokens,
+            evictions: context.evictions.length,
+            originalTokens: context.originalTokens,
+            overBudget: context.overBudget,
+            exhausted: context.exhausted,
+            config: { ...contextConfig },
+            policy: "context.atomic_tool_exchange",
+            policyVersion: "0.1.0",
+          },
+        });
+      }
+
+      const requestMessages = appendHarnessControl(
+        context?.messages ?? messages,
+        orchestration?.control,
+      );
+      const allowedToolNames = orchestration?.offeredToolNames === undefined
+        ? undefined
+        : new Set(orchestration.offeredToolNames);
+      const requestTools = allowedToolNames === undefined
+        ? this.#toolSchemas
+        : this.#toolSchemas.filter((tool) => allowedToolNames.has(tool.name));
+      const requestParams: GenParams = {
+        ...params,
+        ...(orchestration?.requestMaxTokens === undefined
+          ? {}
+          : { maxTokens: orchestration.requestMaxTokens }),
+        ...(orchestration?.toolChoice === undefined ? {} : { toolChoice: orchestration.toolChoice }),
+      };
       const storedSystem = await session.blobs.storeText(this.#options.system);
       await session.bus.emit({
         type: "model.request",
         payload: {
           engine: engine.id,
           model: engine.model,
-          messages: await messageRefs(session, messages),
-          toolsOffered: this.#toolSchemas.map((tool) => tool.name),
-          params: compactRecord(params as Record<string, unknown>),
+          messages: await messageRefs(session, requestMessages),
+          toolsOffered: requestTools.map((tool) => tool.name),
+          params: compactRecord(requestParams as Record<string, unknown>),
           system: storedSystem,
+          ...(orchestration === undefined
+            ? {}
+            : {
+                orchestration: {
+                  phase: orchestration.phase,
+                  ...(orchestration.reason === undefined ? {} : { reason: orchestration.reason }),
+                  workspaceDiffersFromBaseline,
+                  consecutiveNoProgressTurns,
+                  finalizationInterventions,
+                  runUsd,
+                  remainingUsd: maxUsd === undefined ? null : Math.max(0, maxUsd - runUsd),
+                  requestMaxTokens: requestParams.maxTokens ?? null,
+                  toolChoice: requestParams.toolChoice ?? "auto",
+                },
+              }),
         },
       });
 
       let response: ChatResponse;
       try {
         response = await engine.chat(
-          { system: this.#options.system, messages, tools: this.#toolSchemas, params },
+          { system: this.#options.system, messages: requestMessages, tools: requestTools, params: requestParams },
           this.#options.signal,
         );
       } catch (error) {
@@ -384,7 +626,16 @@ export class AgentRunner {
           type: "model.error",
           payload: { message, retriable: false, ...(aborted ? { aborted: true } : {}) },
         });
-        await this.#endTurn(turn, aborted ? "aborted" : "model_error", 0, 0, runUsd);
+        await this.#endTurn(
+          turn,
+          aborted ? "aborted" : "model_error",
+          0,
+          0,
+          runUsd,
+          orchestrationPolicy === undefined
+            ? undefined
+            : { workspaceChanged: false, workspaceDiffersFromBaseline, consecutiveNoProgressTurns, finalizationInterventions },
+        );
         await session.end(aborted ? "aborted" : "failed", message);
         return { runId: session.id, status: aborted ? "aborted" : "failed", turns: turn };
       }
@@ -405,23 +656,68 @@ export class AgentRunner {
           type: "budget.exceeded",
           payload: { kind: "run_usd", limit: maxUsd, observed: runUsd },
         });
-        await this.#endTurn(turn, RUN_COST_LIMIT_STOP_REASON, 0, turnUsd, runUsd);
+        await this.#endTurn(
+          turn,
+          RUN_COST_LIMIT_STOP_REASON,
+          0,
+          turnUsd,
+          runUsd,
+          orchestrationPolicy === undefined
+            ? undefined
+            : { workspaceChanged: false, workspaceDiffersFromBaseline, consecutiveNoProgressTurns, finalizationInterventions },
+        );
         await session.end("aborted", reason);
         return { runId: session.id, status: "aborted", turns: turn };
       }
       if (calls.length === 0) {
-        await this.#endTurn(turn, response.stopReason, 0, turnUsd, runUsd);
         if (response.stopReason === "max_tokens") {
+          await this.#endTurn(
+            turn,
+            response.stopReason,
+            0,
+            turnUsd,
+            runUsd,
+            orchestrationPolicy === undefined
+              ? undefined
+              : { workspaceChanged: false, workspaceDiffersFromBaseline, consecutiveNoProgressTurns, finalizationInterventions },
+          );
           await session.end("aborted", OUTPUT_LIMIT_REASON);
           return { runId: session.id, status: "aborted", turns: turn, text: response.text };
         }
+        if (orchestration?.rejectTextCompletion === true) {
+          consecutiveNoProgressTurns += 1;
+          if (orchestration.countsAsFinalizationIntervention) finalizationInterventions += 1;
+          messages.push({ role: "user", content: WORKSPACE_PROGRESS_REQUIRED_FEEDBACK });
+          await this.#endTurn(
+            turn,
+            WORKSPACE_PROGRESS_REQUIRED_STOP_REASON,
+            0,
+            turnUsd,
+            runUsd,
+            { workspaceChanged: false, workspaceDiffersFromBaseline, consecutiveNoProgressTurns, finalizationInterventions },
+          );
+          continue;
+        }
+        await this.#endTurn(
+          turn,
+          response.stopReason,
+          0,
+          turnUsd,
+          runUsd,
+          orchestrationPolicy === undefined
+            ? undefined
+            : { workspaceChanged: false, workspaceDiffersFromBaseline, consecutiveNoProgressTurns, finalizationInterventions },
+        );
         await session.end("completed");
         return { runId: session.id, status: "completed", turns: turn, text: response.text };
       }
 
       const toolResults: MsgPart[] = [];
+      let workspaceChangedThisTurn = false;
       for (const call of calls) {
         const result = await this.#executeTool(call, turnStart.seq);
+        workspaceChangedThisTurn ||= result.workspaceChanged;
+        if (result.gitTree !== undefined) currentTree = result.gitTree;
         toolResults.push({
           type: "tool_result",
           callId: call.callId,
@@ -429,8 +725,28 @@ export class AgentRunner {
           ...(result.isError ? { isError: true } : {}),
         });
       }
+      workspaceDiffersFromBaseline = baselineTree !== undefined && currentTree !== undefined
+        ? baselineTree !== currentTree
+        : workspaceDiffersFromBaseline || workspaceChangedThisTurn;
+      consecutiveNoProgressTurns = workspaceChangedThisTurn ? 0 : consecutiveNoProgressTurns + 1;
+      if (workspaceDiffersFromBaseline) finalizationInterventions = 0;
+      else if (orchestration?.countsAsFinalizationIntervention === true) finalizationInterventions += 1;
       messages.push({ role: "user", content: toolResults });
-      await this.#endTurn(turn, response.stopReason, calls.length, turnUsd, runUsd);
+      await this.#endTurn(
+        turn,
+        response.stopReason,
+        calls.length,
+        turnUsd,
+        runUsd,
+        orchestrationPolicy === undefined
+          ? undefined
+          : {
+              workspaceChanged: workspaceChangedThisTurn,
+              workspaceDiffersFromBaseline,
+              consecutiveNoProgressTurns,
+              finalizationInterventions,
+            },
+      );
     }
 
     await session.end("aborted", `Maximum turn count (${maxTurns}) reached`);
@@ -443,9 +759,10 @@ export class AgentRunner {
     toolCalls: number,
     turnUsd: number,
     runUsd: number,
+    progress?: TurnProgress,
   ): Promise<void> {
     const { session, checkpointManager } = this.#options;
-    await session.endTurn(turn, stopReason, toolCalls);
+    await session.endTurn(turn, stopReason, toolCalls, progress);
     if (checkpointManager !== undefined) await session.checkpoint(checkpointManager);
     if (this.#options.shouldEmitBudgetTick?.() === false) return;
     await session.bus.emit({
@@ -459,7 +776,10 @@ export class AgentRunner {
     });
   }
 
-  async #executeTool(call: { name: string; argsJson: string; callId: string }, planStepId: number): Promise<{ output: string; isError: boolean }> {
+  async #executeTool(
+    call: { name: string; argsJson: string; callId: string },
+    planStepId: number,
+  ): Promise<ToolExecutionOutcome> {
     const { session } = this.#options;
     const definition = this.#definitions.get(call.name);
     let parsedArguments: unknown;
@@ -509,11 +829,12 @@ export class AgentRunner {
         type: "tool.result",
         payload: { callId: call.callId, ok: true, output: prior.storedOutput, durationMs: prior.durationMs },
       });
-      return { output: prior.output, isError: false };
+      return { output: prior.output, isError: false, workspaceChanged: false };
     }
 
+    let beforeCheckpoint: Checkpoint | undefined;
     if (this.#options.checkpointManager !== undefined && sideEffect !== "none") {
-      await session.checkpoint(this.#options.checkpointManager);
+      beforeCheckpoint = await session.checkpoint(this.#options.checkpointManager);
     }
 
     await session.bus.emit({
@@ -529,16 +850,14 @@ export class AgentRunner {
       });
       await session.bus.emit({
         type: "tool.error",
-        payload: {
-          callId: call.callId,
-          ok: false,
-          failureClass: failure.failureClass,
-          message: failure.message,
-          retriable: failure.retriable,
-          attempt: 1,
-        },
+        payload: await toolErrorPayload(session, call.callId, failure),
       });
-      return { output: failure.message, isError: true };
+      return {
+        output: modelVisibleToolError(failure),
+        isError: true,
+        workspaceChanged: false,
+        ...(beforeCheckpoint?.gitTree === undefined ? {} : { gitTree: beforeCheckpoint.gitTree }),
+      };
     }
 
     const context: ToolExecutionContext = {
@@ -547,6 +866,7 @@ export class AgentRunner {
       allowNetwork: this.#options.allowNetwork ?? false,
     };
     const started = performance.now();
+    let outcome: Pick<ToolExecutionOutcome, "output" | "isError">;
     try {
       const result = await definition.execute(parsedArguments, context);
       const durationMs = durationFromMetadata(result.metadata, performance.now() - started);
@@ -557,25 +877,33 @@ export class AgentRunner {
         type: "tool.result",
         payload: { callId: call.callId, ok: true, output: storedOutput, durationMs },
       });
-      return { output: result.output, isError: false };
+      outcome = { output: result.output, isError: false };
     } catch (error) {
       const failure = toToolExecutionError(error);
       await session.bus.emit({
         type: "tool.error",
-        payload: {
-          callId: call.callId,
-          ok: false,
-          failureClass: failure.failureClass,
-          message: failure.message,
-          retriable: failure.retriable,
-          attempt: 1,
-        },
+        payload: await toolErrorPayload(session, call.callId, failure),
       });
-      return { output: failure.message, isError: true };
-    } finally {
-      if (this.#options.checkpointManager !== undefined && sideEffect !== "none") {
-        await session.checkpoint(this.#options.checkpointManager);
-      }
+      outcome = {
+        output: modelVisibleToolError(failure),
+        isError: true,
+      };
     }
+
+    const afterCheckpoint = this.#options.checkpointManager !== undefined && sideEffect !== "none"
+      ? await session.checkpoint(this.#options.checkpointManager)
+      : undefined;
+    const treesChanged = beforeCheckpoint?.gitTree !== undefined
+      && afterCheckpoint?.gitTree !== undefined
+      && beforeCheckpoint.gitTree !== afterCheckpoint.gitTree;
+    const directWriteFallback = beforeCheckpoint?.gitTree === undefined
+      && afterCheckpoint?.gitTree === undefined
+      && outcome.isError === false
+      && definition.progressRole === "direct_workspace_write";
+    return {
+      ...outcome,
+      workspaceChanged: treesChanged || directWriteFallback,
+      ...(afterCheckpoint?.gitTree === undefined ? {} : { gitTree: afterCheckpoint.gitTree }),
+    };
   }
 }

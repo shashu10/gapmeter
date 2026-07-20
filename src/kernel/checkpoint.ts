@@ -58,6 +58,8 @@ export interface Checkpoint {
   eventSeq: number;
   gitCommit: string;
   gitRef: string;
+  /** Git tree fingerprint used to distinguish real workspace progress from no-op tools. */
+  gitTree?: string;
 }
 
 /** A source of immutable workspace checkpoints for a run. */
@@ -118,7 +120,7 @@ export class GitCheckpointManager implements CheckpointProvider {
         await requireGit(this.workspace, ["update-ref", this.ref, commit, previous]);
       }
 
-      return { eventSeq, gitCommit: commit, gitRef: this.ref };
+      return { eventSeq, gitCommit: commit, gitRef: this.ref, gitTree: tree };
     } finally {
       await rm(indexPath, { force: true }).catch(() => undefined);
       await rm(`${indexPath}.lock`, { force: true }).catch(() => undefined);

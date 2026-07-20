@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, readdir, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { z } from "zod";
 
 import type {
   ChatRequest,
@@ -21,6 +22,7 @@ import {
   executeLocalRun,
 } from "../../src/run/execute.ts";
 import { writeFileTool } from "../../src/tools/fs.ts";
+import { defineTool } from "../../src/tools/types.ts";
 
 const temporaryDirectories: string[] = [];
 
@@ -248,11 +250,14 @@ describe("executeLocalRun", () => {
 
     const events = await readTraceFile(summary.tracePath);
     expect(runEnd(events)).toEqual({ status: "completed" });
-    expect(events.filter((event) => event.type === "run.checkpoint")).toHaveLength(4);
+    expect(events.filter((event) => event.type === "run.checkpoint")).toHaveLength(5);
+    expect(events.filter((event) => event.type === "context.assembled")).toHaveLength(2);
     expect(events.filter((event) => event.type === "budget.tick")).toHaveLength(2);
     expect(events.map((event) => event.type)).toEqual([
       "run.start",
+      "run.checkpoint",
       "turn.start",
+      "context.assembled",
       "model.request",
       "model.response",
       "run.checkpoint",
@@ -263,6 +268,7 @@ describe("executeLocalRun", () => {
       "run.checkpoint",
       "budget.tick",
       "turn.start",
+      "context.assembled",
       "model.request",
       "model.response",
       "turn.end",
@@ -281,11 +287,30 @@ describe("executeLocalRun", () => {
       tools: ["write_file"],
       allowNetwork: false,
       workspaceInitialized: false,
+      context: {
+        strategy: "atomic_tool_exchange_v1",
+        budgetTokens: 12000,
+        preserveRecentTurns: 2,
+        staleToolResultTurns: 1,
+        charsPerToken: 3.6,
+      },
+      orchestration: {
+        strategy: "git_tree_finalization_v1",
+        completionRequiresWorkspaceChange: true,
+        draftAfterNoProgressTurns: 2,
+        draftAtUsdPct: 0.25,
+        finalizeAtUsdPct: 0.7,
+        reserveTurns: 3,
+        maxFinalizationInterventions: 3,
+        draftMaxTokens: 2048,
+        finalizeMaxTokens: 1024,
+      },
     });
     for (const event of events) {
       if (event.type !== "run.checkpoint") continue;
       const checkpoint = event.payload as EventPayload<"run.checkpoint">;
       await git(workspace, ["cat-file", "-e", `${checkpoint.gitCommit}^{commit}`]);
+      expect(checkpoint.gitTree).toMatch(/^[a-f0-9]{40}$/);
     }
     expect(await git(workspace, ["rev-parse", "HEAD"])).toBe(originalHead);
     expect(await git(workspace, ["diff", "--cached", "--name-only"])).toBe(originalIndex);
@@ -299,6 +324,161 @@ describe("executeLocalRun", () => {
     expect(engine?.requests).toHaveLength(2);
     expect((await readTraceFile(replay.tracePath)).map(semanticEvent)).toEqual(events.map(semanticEvent));
     expect(await readFile(join(workspace, "index.html"), "utf8")).toBe("<h1>Snake</h1>\n");
+  });
+
+  test("forces a persistent draft after successful workspace probes make no Git tree progress", async () => {
+    const root = await temporaryDirectory();
+    const workspace = await createGitWorkspace(root, "no-progress-workspace");
+    const profilesDirectory = await createProfileDirectory(root);
+    const dataDirectory = join(root, "no-progress-data");
+    const replayDataDirectory = join(root, "no-progress-replay-data");
+    let probeCalls = 0;
+    let engine: ScriptedEngine | undefined;
+    const probeTool = defineTool({
+      name: "workspace_probe",
+      description: "Perform a successful workspace-scoped probe without changing files.",
+      sideEffect: "workspace",
+      progressRole: "possible_workspace_write",
+      inputSchema: z.object({}).strict(),
+      execute: async () => {
+        probeCalls += 1;
+        return { output: "Probe completed without changing the workspace.", metadata: { durationMs: 1 } };
+      },
+    });
+
+    const summary = await executeLocalRun(
+      {
+        instruction: "Create deliverable.txt containing exactly: durable result",
+        workspace,
+        profilesDirectory,
+        dataDirectory,
+        engineId: "fixture",
+        maxTurns: 8,
+        maxTokens: 4096,
+        maxUsd: 1,
+        env: {},
+      },
+      {
+        tools: [probeTool, writeFileTool],
+        engineFactory: (profile) => {
+          engine = new ScriptedEngine(profile, [
+            {
+              toolCalls: [{ name: "workspace_probe", argsJson: "{}", callId: "probe-1" }],
+              usage: { inputTokens: 10, outputTokens: 5 },
+              stopReason: "tool_use",
+              raw: { fixtureTurn: 1 },
+            },
+            {
+              toolCalls: [{ name: "workspace_probe", argsJson: "{}", callId: "probe-2" }],
+              usage: { inputTokens: 12, outputTokens: 5 },
+              stopReason: "tool_use",
+              raw: { fixtureTurn: 2 },
+            },
+            {
+              toolCalls: [{
+                name: "write_file",
+                argsJson: JSON.stringify({ path: "deliverable.txt", content: "durable result\n" }),
+                callId: "forced-draft",
+              }],
+              usage: { inputTokens: 14, outputTokens: 8 },
+              stopReason: "tool_use",
+              raw: { fixtureTurn: 3 },
+            },
+            {
+              text: "Created and checked the requested deliverable.",
+              usage: { inputTokens: 16, outputTokens: 7 },
+              stopReason: "end_turn",
+              raw: { fixtureTurn: 4 },
+            },
+          ]);
+          return engine;
+        },
+      },
+    );
+
+    expect(summary).toMatchObject({
+      status: "completed",
+      turns: 4,
+      text: "Created and checked the requested deliverable.",
+      toolCalls: 3,
+    });
+    expect(probeCalls).toBe(2);
+    expect(await readFile(join(workspace, "deliverable.txt"), "utf8")).toBe("durable result\n");
+    expect(engine?.requests).toHaveLength(4);
+    expect(engine?.requests[2]?.tools.map((tool) => tool.name)).toEqual(["write_file"]);
+    expect(engine?.requests[2]?.params).toEqual({
+      maxTokens: 2048,
+      temperature: 0,
+      toolChoice: { name: "write_file" },
+    });
+
+    const events = await readTraceFile(summary.tracePath);
+    const modelRequests = events.filter(
+      (event): event is KernelEvent<EventPayload<"model.request">> => event.type === "model.request",
+    );
+    expect(modelRequests[2]?.payload.orchestration).toMatchObject({
+      phase: "draft_required",
+      reason: "no_progress",
+      workspaceDiffersFromBaseline: false,
+      consecutiveNoProgressTurns: 2,
+      requestMaxTokens: 2048,
+      toolChoice: { name: "write_file" },
+    });
+    const turns = events
+      .filter((event): event is KernelEvent<EventPayload<"turn.end">> => event.type === "turn.end")
+      .map((event) => event.payload);
+    expect(turns).toEqual([
+      {
+        turn: 1,
+        stopReason: "tool_use",
+        toolCalls: 1,
+        workspaceChanged: false,
+        workspaceDiffersFromBaseline: false,
+        consecutiveNoProgressTurns: 1,
+        finalizationInterventions: 0,
+      },
+      {
+        turn: 2,
+        stopReason: "tool_use",
+        toolCalls: 1,
+        workspaceChanged: false,
+        workspaceDiffersFromBaseline: false,
+        consecutiveNoProgressTurns: 2,
+        finalizationInterventions: 0,
+      },
+      {
+        turn: 3,
+        stopReason: "tool_use",
+        toolCalls: 1,
+        workspaceChanged: true,
+        workspaceDiffersFromBaseline: true,
+        consecutiveNoProgressTurns: 0,
+        finalizationInterventions: 0,
+      },
+      {
+        turn: 4,
+        stopReason: "end_turn",
+        toolCalls: 0,
+        workspaceChanged: false,
+        workspaceDiffersFromBaseline: true,
+        consecutiveNoProgressTurns: 0,
+        finalizationInterventions: 0,
+      },
+    ]);
+
+    const replay = await replayDeterministically({
+      sourceTracePath: summary.tracePath,
+      targetDataDirectory: replayDataDirectory,
+      tools: [probeTool, writeFileTool],
+    });
+    expect(replay.run).toMatchObject({
+      status: "completed",
+      turns: 4,
+      text: "Created and checked the requested deliverable.",
+    });
+    expect(probeCalls).toBe(2);
+    expect(engine?.requests).toHaveLength(4);
+    expect((await readTraceFile(replay.tracePath)).map(semanticEvent)).toEqual(events.map(semanticEvent));
   });
 
   test("rejects a missing API key before creating or initializing the workspace", async () => {
@@ -466,6 +646,7 @@ describe("executeLocalRun", () => {
         profilesDirectory,
         dataDirectory,
         engineId: "authenticated-fixture",
+        requireWorkspaceChange: false,
         env: { [keyEnvironmentName]: sentinelApiKey },
         onEvent: (event) => emittedEvents.push(event),
       },
@@ -531,7 +712,7 @@ describe("executeLocalRun", () => {
       message: "fixture provider exploded",
       retriable: false,
     });
-    expect(events.filter((event) => event.type === "run.checkpoint")).toHaveLength(1);
+    expect(events.filter((event) => event.type === "run.checkpoint")).toHaveLength(2);
     expect(events.filter((event) => event.type === "budget.tick")).toHaveLength(1);
     expect(runEnd(events)).toEqual({ status: "failed", reason: "fixture provider exploded" });
   });
@@ -549,6 +730,7 @@ describe("executeLocalRun", () => {
         profilesDirectory,
         dataDirectory,
         engineId: "fixture",
+        requireWorkspaceChange: false,
         env: {},
       },
       {

@@ -3,6 +3,7 @@ export * from "./agent.ts";
 export * from "./bus.ts";
 export * from "./canonical.ts";
 export * from "./checkpoint.ts";
+export * from "./context-assembly.ts";
 export * from "./events.ts";
 export * from "./id.ts";
 export * from "./replay.ts";

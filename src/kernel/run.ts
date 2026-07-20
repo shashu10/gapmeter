@@ -167,8 +167,16 @@ export class RunSession {
     return this.bus.emit({ type: "turn.start", payload: { turn } });
   }
 
-  async endTurn(turn: number, stopReason: string, toolCalls: number): Promise<KernelEvent<EventPayload<"turn.end">>> {
-    return this.bus.emit({ type: "turn.end", payload: { turn, stopReason, toolCalls } });
+  async endTurn(
+    turn: number,
+    stopReason: string,
+    toolCalls: number,
+    progress: Pick<
+      EventPayload<"turn.end">,
+      "workspaceChanged" | "workspaceDiffersFromBaseline" | "consecutiveNoProgressTurns" | "finalizationInterventions"
+    > = {},
+  ): Promise<KernelEvent<EventPayload<"turn.end">>> {
+    return this.bus.emit({ type: "turn.end", payload: { turn, stopReason, toolCalls, ...progress } });
   }
 
   async pause(reason?: string): Promise<void> {

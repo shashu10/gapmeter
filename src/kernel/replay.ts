@@ -1,5 +1,13 @@
-import { dirname, join } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { ChatRequest, ChatResponse, Engine, GenParams, Msg } from "../engines/types.ts";
+import {
+  ATOMIC_TOOL_EXCHANGE_STRATEGY,
+  type AgentContextConfig,
+} from "./context-assembly.ts";
+import {
+  WORKSPACE_PROGRESS_STRATEGY,
+  type WorkspaceProgressConfig,
+} from "../policies/orchestration.ts";
 import { ToolExecutionError, type ToolDefinition } from "../tools/types.ts";
 import {
   AgentAbortError,
@@ -157,9 +165,14 @@ function recordedTools(definitions: readonly ToolDefinition[], tape: ReplayTape,
         throw new ReplayDivergenceError(tape.cursor, `expected a recorded tool outcome, received ${tape.nextType ?? "end of trace"}`);
       }
       const errorEvent = tape.peek("tool.error");
+      const output = await resolveStoredContent(blobs, errorEvent.payload.output);
       throw new ToolExecutionError(errorEvent.payload.message, {
         failureClass: errorEvent.payload.failureClass,
-        code: "RECORDED_TOOL_ERROR",
+        // v0.1 traces did not record a code. The empty internal sentinel lets
+        // AgentRunner reproduce their message-only event and tool result.
+        code: errorEvent.payload.code ?? "",
+        hint: errorEvent.payload.hint,
+        output,
         retriable: errorEvent.payload.retriable,
       });
     },
@@ -168,6 +181,8 @@ function recordedTools(definitions: readonly ToolDefinition[], tape: ReplayTape,
 
 export interface DeterministicReplayOptions {
   sourceTracePath: string;
+  /** Defaults to the parent of the source trace's `traces` directory. */
+  sourceDataDirectory?: string;
   targetDataDirectory: string;
   tools: readonly ToolDefinition[];
 }
@@ -183,17 +198,48 @@ function isSignalBoundaryAbort(tape: ReplayTape): boolean {
   return payload.status === "aborted" && payload.reason === SIGNAL_ABORT_REASON;
 }
 
+function pathIsWithin(parent: string, candidate: string): boolean {
+  const path = relative(parent, candidate);
+  return path === "" || (!path.startsWith(`..${sep}`) && path !== ".." && !isAbsolute(path));
+}
+
+function recordValue(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : undefined;
+}
+
+function recordedContextConfig(resolvedConfig: Record<string, unknown>): AgentContextConfig | undefined {
+  const value = recordValue(resolvedConfig.context);
+  return value?.strategy === ATOMIC_TOOL_EXCHANGE_STRATEGY
+    ? value as unknown as AgentContextConfig
+    : undefined;
+}
+
+function recordedOrchestrationConfig(
+  resolvedConfig: Record<string, unknown>,
+): WorkspaceProgressConfig | undefined {
+  const value = recordValue(resolvedConfig.orchestration);
+  return value?.strategy === WORKSPACE_PROGRESS_STRATEGY
+    ? value as unknown as WorkspaceProgressConfig
+    : undefined;
+}
+
 export async function replayDeterministically(options: DeterministicReplayOptions): Promise<DeterministicReplayResult> {
   const source = await readTraceFile(options.sourceTracePath);
   const tape = new ReplayTape(source);
   const start = tape.peek("run.start");
-  const sourceDataDirectory = dirname(dirname(options.sourceTracePath));
+  const sourceDataDirectory = resolve(options.sourceDataDirectory ?? dirname(dirname(options.sourceTracePath)));
+  const targetDataDirectory = resolve(options.targetDataDirectory);
+  if (pathIsWithin(sourceDataDirectory, targetDataDirectory)) {
+    throw new ReplayDivergenceError(0, "target data directory must be outside the retained source data directory");
+  }
   const sourceBlobs = new BlobStore(join(sourceDataDirectory, "blobs"));
   const instruction = await resolveStoredContent(sourceBlobs, start.payload.instruction);
   if (instruction === undefined) throw new ReplayDivergenceError(0, "run.start has no instruction");
 
   const session = await RunSession.create({
-    dataDirectory: options.targetDataDirectory,
+    dataDirectory: targetDataDirectory,
     instruction,
     engine: start.payload.engine,
     model: start.payload.model,
@@ -239,6 +285,7 @@ export async function replayDeterministically(options: DeterministicReplayOption
   const engine = new RecordedEngine({ id: start.payload.engine, model: start.payload.model, tape, blobs: sourceBlobs });
   const tools = recordedTools(options.tools, tape, sourceBlobs);
   const recordedTurns = source.filter((event) => event.type === "turn.start").length;
+  const recordedLimits = recordValue(start.payload.resolvedConfig.limits);
   const recordedBudgetTick = source.find((event) => event.type === "budget.tick")?.payload;
   const tickCap = typeof recordedBudgetTick === "object"
     && recordedBudgetTick !== null
@@ -257,16 +304,27 @@ export async function replayDeterministically(options: DeterministicReplayOption
     ? recordedBudgetExceeded.limit
     : undefined;
   // A run may crash after recording budget.exceeded but before its first tick.
-  const maxUsd = tickCap ?? exceededCap;
+  const configuredMaxUsd = recordedLimits?.maxUsd;
+  const maxUsd = typeof configuredMaxUsd === "number" && Number.isFinite(configuredMaxUsd)
+    ? configuredMaxUsd
+    : tickCap ?? exceededCap;
   const hasSignalBoundaryAbort = source.some((event) => {
     if (event.type !== "run.end") return false;
     const payload = event.payload as EventPayload<"run.end">;
     return payload.status === "aborted" && payload.reason === SIGNAL_ABORT_REASON;
   });
-  const maxTurns = Math.max(1, recordedTurns + (hasSignalBoundaryAbort ? 1 : 0));
+  const configuredMaxTurns = recordedLimits?.maxTurns;
+  const maxTurns = typeof configuredMaxTurns === "number"
+    && Number.isInteger(configuredMaxTurns)
+    && configuredMaxTurns > 0
+    ? configuredMaxTurns
+    : Math.max(1, recordedTurns + (hasSignalBoundaryAbort ? 1 : 0));
   const checkpointManager = source.some((event) => event.type === "run.checkpoint")
     ? new RecordedCheckpointProvider(session.id, tape)
     : undefined;
+  const context = recordedContextConfig(start.payload.resolvedConfig);
+  const orchestration = recordedOrchestrationConfig(start.payload.resolvedConfig);
+  const recordedParams = recordValue(start.payload.resolvedConfig.params);
 
   const runner = new AgentRunner({
     session,
@@ -275,9 +333,11 @@ export async function replayDeterministically(options: DeterministicReplayOption
     workspace: start.payload.workspace,
     system,
     instruction,
-    params: (firstRequest?.payload.params ?? {}) as GenParams,
+    params: (recordedParams ?? firstRequest?.payload.params ?? {}) as GenParams,
     maxTurns,
     ...(maxUsd === undefined ? {} : { maxUsd }),
+    ...(context === undefined ? {} : { context }),
+    ...(orchestration === undefined ? {} : { orchestration }),
     costForResponse: () => tape.peek("model.response").cost ?? {},
     signal: replayAbort.signal,
     shouldEmitBudgetTick: () => tape.nextType === "budget.tick",

@@ -13,9 +13,17 @@ import {
 } from "../engines/index.ts";
 import { AgentRunner, type AgentRunResult } from "../kernel/agent.ts";
 import { GitCheckpointManager, type CheckpointProvider } from "../kernel/checkpoint.ts";
+import {
+  ATOMIC_TOOL_EXCHANGE_STRATEGY,
+  type AgentContextConfig,
+} from "../kernel/context-assembly.ts";
 import type { EventPayload, KernelEvent } from "../kernel/events.ts";
 import { RunSession } from "../kernel/run.ts";
 import { readTraceFile } from "../kernel/trace.ts";
+import {
+  WORKSPACE_PROGRESS_STRATEGY,
+  type WorkspaceProgressConfig,
+} from "../policies/orchestration.ts";
 import { toolRegistry } from "../tools/registry.ts";
 import type { ToolDefinition } from "../tools/types.ts";
 import { resolveSystemPrompt } from "./prompt.ts";
@@ -25,6 +33,8 @@ export const DEFAULT_ENGINE_ID = "claude-sonnet";
 export const DEFAULT_MAX_TURNS = 20;
 export const DEFAULT_MAX_USD = 1;
 export const DEFAULT_PROFILES_DIRECTORY = fileURLToPath(new URL("../../profiles/", import.meta.url));
+export const DEFAULT_CONTEXT_BUDGET_CEILING = 12_000;
+export const DEFAULT_CONTEXT_BUDGET_FLOOR = 4_096;
 
 export class LocalRunConfigurationError extends Error {
   constructor(message: string, options?: ErrorOptions) {
@@ -64,6 +74,8 @@ export interface LocalRunOptions {
   maxTurns?: number;
   maxTokens?: number;
   maxUsd?: number;
+  /** Require at least one persistent workspace change before accepting completion. */
+  requireWorkspaceChange?: boolean;
   allowNetwork?: boolean;
   signal?: AbortSignal;
   env?: Record<string, string | undefined>;
@@ -174,6 +186,41 @@ function resolvedParams(profile: EngineProfile, maxTokens: number | undefined): 
     ...defaults,
     maxTokens: maxTokens ?? defaults.maxTokens ?? profile.defaultMaxTokens,
     ...(defaults.extra === undefined ? {} : { extra: { ...defaults.extra } }),
+  };
+}
+
+export function resolvedContextConfig(
+  profile: EngineProfile,
+  maxTurns: number,
+  maxUsd: number,
+): AgentContextConfig {
+  const effectiveLimit = positiveInteger("effectiveContextTokens", profile.effectiveContextTokens);
+  const floor = Math.min(DEFAULT_CONTEXT_BUDGET_FLOOR, effectiveLimit);
+  const ceiling = Math.min(DEFAULT_CONTEXT_BUDGET_CEILING, effectiveLimit);
+  const affordablePerTurn = profile.pricing === undefined || profile.pricing.inputPerMtok <= 0
+    ? ceiling
+    : Math.floor((maxUsd * 1_000_000 / maxTurns / profile.pricing.inputPerMtok) * 0.65);
+  const budgetTokens = Math.max(floor, Math.min(ceiling, affordablePerTurn));
+  return {
+    strategy: ATOMIC_TOOL_EXCHANGE_STRATEGY,
+    budgetTokens,
+    preserveRecentTurns: 2,
+    staleToolResultTurns: 1,
+    charsPerToken: profile.charsPerToken,
+  };
+}
+
+export function resolvedWorkspaceProgressConfig(): WorkspaceProgressConfig {
+  return {
+    strategy: WORKSPACE_PROGRESS_STRATEGY,
+    completionRequiresWorkspaceChange: true,
+    draftAfterNoProgressTurns: 2,
+    draftAtUsdPct: 0.25,
+    finalizeAtUsdPct: 0.7,
+    reserveTurns: 3,
+    maxFinalizationInterventions: 3,
+    draftMaxTokens: 2_048,
+    finalizeMaxTokens: 1_024,
   };
 }
 
@@ -288,6 +335,10 @@ export async function executeLocalRun(
   }
 
   const tools = dependencies.tools ?? toolRegistry.definitions();
+  const context = resolvedContextConfig(profile, maxTurns, maxUsd);
+  const orchestration = input.requireWorkspaceChange === false
+    ? undefined
+    : resolvedWorkspaceProgressConfig();
   const resolvedConfig: Record<string, unknown> = {
     command: "run",
     engine: { id: profile.id, model: profile.model, adapter: profile.adapter },
@@ -297,6 +348,8 @@ export async function executeLocalRun(
     allowNetwork: input.allowNetwork ?? false,
     workspaceInitialized: workspace.initialized,
     effectiveContextTokens: profile.effectiveContextTokens,
+    context,
+    ...(orchestration === undefined ? {} : { orchestration }),
     pricing: profile.pricing ?? null,
     prompt: {
       source: prompt.source,
@@ -337,6 +390,8 @@ export async function executeLocalRun(
       pricing: profile.pricing,
       maxTurns,
       maxUsd,
+      context,
+      ...(orchestration === undefined ? {} : { orchestration }),
       allowNetwork: input.allowNetwork ?? false,
       checkpointManager,
       signal: input.signal,
