@@ -33,7 +33,7 @@ export const DEFAULT_ENGINE_ID = "claude-sonnet";
 export const DEFAULT_MAX_TURNS = 20;
 export const DEFAULT_MAX_USD = 1;
 export const DEFAULT_PROFILES_DIRECTORY = fileURLToPath(new URL("../../profiles/", import.meta.url));
-export const DEFAULT_CONTEXT_BUDGET_CEILING = 12_000;
+export const DEFAULT_CONTEXT_BUDGET_CEILING = 850_000;
 export const DEFAULT_CONTEXT_BUDGET_FLOOR = 4_096;
 
 export class LocalRunConfigurationError extends Error {
@@ -219,12 +219,12 @@ export function resolvedWorkspaceProgressConfig(): WorkspaceProgressConfig {
     finalizeAtUsdPct: 0.7,
     reserveTurns: 3,
     maxFinalizationInterventions: 3,
-    draftMaxTokens: 8_192,
-    finalizeMaxTokens: 8_192,
+    draftMaxTokens: 128_000,
+    finalizeMaxTokens: 128_000,
     validationTurnsAfterMutation: 1,
-    validationMaxTokens: 8_192,
+    validationMaxTokens: 128_000,
     validationFailureRetries: 2,
-    finalResponseMaxTokens: 8_192,
+    finalResponseMaxTokens: 128_000,
   };
 }
 

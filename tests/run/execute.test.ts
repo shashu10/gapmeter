@@ -305,7 +305,7 @@ describe("executeLocalRun", () => {
       workspaceInitialized: false,
       context: {
         strategy: "atomic_tool_exchange_v1",
-        budgetTokens: 12000,
+        budgetTokens: 32000,
         preserveRecentTurns: 2,
         staleToolResultTurns: 1,
         charsPerToken: 3.6,
@@ -318,12 +318,12 @@ describe("executeLocalRun", () => {
         finalizeAtUsdPct: 0.7,
         reserveTurns: 3,
         maxFinalizationInterventions: 3,
-        draftMaxTokens: 8192,
-        finalizeMaxTokens: 8192,
+        draftMaxTokens: 128000,
+        finalizeMaxTokens: 128000,
         validationTurnsAfterMutation: 1,
-        validationMaxTokens: 8192,
+        validationMaxTokens: 128000,
         validationFailureRetries: 2,
-        finalResponseMaxTokens: 8192,
+        finalResponseMaxTokens: 128000,
       },
     });
     for (const event of events) {

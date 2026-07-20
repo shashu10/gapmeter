@@ -45,14 +45,20 @@ describe("TOML engine registry", () => {
         cacheWritePerMtok: 1.25,
       },
     });
-    expect(registry.getProfile("claude-sonnet").pricing).toEqual({
-      inputPerMtok: 2,
-      outputPerMtok: 10,
-      cacheReadPerMtok: 0.2,
-      cacheWritePerMtok: 2.5,
-      sourceUrl: "https://platform.claude.com/docs/en/about-claude/pricing",
-      retrievedAt: "2026-07-19",
-      validUntil: "2026-08-31",
+    expect(registry.getProfile("claude-sonnet")).toMatchObject({
+      effectiveContextTokens: 1000000,
+      charsPerToken: 2.7,
+      defaultMaxTokens: 128000,
+      defaults: { extra: { output_config: { effort: "max" } } },
+      pricing: {
+        inputPerMtok: 2,
+        outputPerMtok: 10,
+        cacheReadPerMtok: 0.2,
+        cacheWritePerMtok: 2.5,
+        sourceUrl: "https://platform.claude.com/docs/en/about-claude/pricing",
+        retrievedAt: "2026-07-19",
+        validUntil: "2026-08-31",
+      },
     });
     expect(registry.getProfile("kimi-k3").defaults.reasoningEffort).toBe("max");
     expect(registry.getProfile("kimi-k2.7").model).toBe("kimi-k2.7-code");

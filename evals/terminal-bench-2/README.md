@@ -119,8 +119,14 @@ adapter from this checkout; it is unrelated to the provider key.
 
 When establishing a working baseline matters more than minimizing cost, use
 the pinned Sonnet configuration. It still runs exactly one task once with no
-retry, but allows 32 turns, 8,192 output tokens in every phase, and a $5 hard
-run cap. The cap is a ceiling, not expected spend.
+retry, but allows 128 turns, Anthropic's 128,000-token maximum output in every
+phase, the provider's `max` effort setting, and a $1,000 run-cost stop threshold.
+The threshold is a safety fuse, not expected spend, and is checked after each
+provider response. Anthropic defines token/context limits, but not
+Gapmeter turn or dollar maxima; 128 turns and $1,000 are deliberately high,
+finite safety fuses for this single-trial preset. The profile exposes Sonnet's
+1,000,000-token context window; Gapmeter reserves 128,000 tokens for output and
+additional headroom for the system prompt and tool schemas.
 
 ```sh
 GAPMETER_JOB_DIR="./jobs/terminal-bench-2/regex-log-gapmeter-sonnet-success-$(date +%Y%m%d-%H%M%S)"

@@ -536,9 +536,9 @@ class HarborConfigTests(unittest.TestCase):
             config.agents[0].kwargs,
             {
                 "engine_id": "claude-sonnet",
-                "max_turns": 32,
-                "max_tokens": 8192,
-                "max_usd": 5.0,
+                "max_turns": 128,
+                "max_tokens": 128000,
+                "max_usd": 1000.0,
                 "allow_network": False,
             },
         )
