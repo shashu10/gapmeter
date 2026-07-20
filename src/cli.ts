@@ -2,12 +2,14 @@
 
 import { Command, CommanderError, InvalidArgumentError } from "commander";
 import { readFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
 import {
   EngineConfigurationError,
   EngineProfileError,
 } from "./engines/index.ts";
-import type { KernelEvent } from "./kernel/events.ts";
+import type { AgentRunResult } from "./kernel/agent.ts";
+import type { EventPayload, KernelEvent } from "./kernel/events.ts";
+import { replayDeterministically } from "./kernel/replay.ts";
 import { readTraceFile } from "./kernel/trace.ts";
 import {
   DEFAULT_ENGINE_ID,
@@ -21,9 +23,41 @@ import {
 } from "./run/execute.ts";
 import { WorkspacePreparationError } from "./run/workspace.ts";
 import { emitInstructionFiles, parseCanonicalSpec } from "./speccompiler/index.ts";
+import { toolRegistry } from "./tools/registry.ts";
+
+export interface ReplayOptions {
+  sourceTracePath: string;
+  sourceDataDirectory?: string;
+  targetDataDirectory: string;
+}
+
+export interface ReplaySummary extends AgentRunResult {
+  mode: "deterministic_replay";
+  sourceRunId: string;
+  sourceTracePath: string;
+  sourceDataDirectory: string;
+  dataDirectory: string;
+  tracePath: string;
+  engine: string;
+  model: string;
+  workspace: string;
+  eventsReplayed: number;
+  toolCalls: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  recordedCostUsd: number;
+  liveProviderCalls: 0;
+  liveToolCalls: 0;
+  verified: true;
+  reason?: string;
+}
+
+export type ReplayExecutor = (options: ReplayOptions) => Promise<ReplaySummary>;
 
 export interface CliDependencies {
   executeRun?: typeof executeLocalRun;
+  executeReplay?: ReplayExecutor;
   stdout?: (text: string) => void;
   stderr?: (text: string) => void;
   setExitCode?: (code: number) => void;
@@ -75,7 +109,88 @@ function humanSummary(summary: LocalRunSummary, stdout: (text: string) => void, 
   if (summary.reason !== undefined) stderr(`gapmeter: ${summary.reason}\n`);
 }
 
-function exitCodeFor(summary: LocalRunSummary): number {
+function humanReplaySummary(
+  summary: ReplaySummary,
+  stdout: (text: string) => void,
+  stderr: (text: string) => void,
+): void {
+  if (summary.text !== undefined && summary.text.length > 0) stdout(`${summary.text}\n`);
+  stderr(
+    `gapmeter: replay verified · ${summary.status} · ${summary.turns} turns · ${summary.toolCalls} recorded tool calls · $${summary.recordedCostUsd.toFixed(6)} recorded\n`,
+  );
+  stderr(`gapmeter: source ${summary.sourceTracePath}\n`);
+  stderr(`gapmeter: trace ${summary.tracePath}\n`);
+  stderr("gapmeter: 0 live provider calls · 0 live tool calls\n");
+  if (summary.reason !== undefined) stderr(`gapmeter: ${summary.reason}\n`);
+}
+
+async function executeReplay(options: ReplayOptions): Promise<ReplaySummary> {
+  // Replay needs the current schemas and names, but it must never receive a
+  // callable live implementation. replayDeterministically replaces these
+  // inert definitions with recorded outcomes before constructing AgentRunner.
+  const inertTools = toolRegistry.definitions().map((definition) => ({
+    ...definition,
+    execute: async () => {
+      throw new Error(`Replay safety invariant failed: attempted live tool ${definition.name}`);
+    },
+  }));
+  const result = await replayDeterministically({
+    sourceTracePath: options.sourceTracePath,
+    ...(options.sourceDataDirectory === undefined ? {} : { sourceDataDirectory: options.sourceDataDirectory }),
+    targetDataDirectory: options.targetDataDirectory,
+    tools: inertTools,
+  });
+  const [sourceEvents, replayEvents] = await Promise.all([
+    readTraceFile(options.sourceTracePath),
+    readTraceFile(result.tracePath),
+  ]);
+  const sourceStart = sourceEvents[0];
+  const replayStart = replayEvents[0];
+  if (sourceStart?.type !== "run.start" || replayStart?.type !== "run.start") {
+    throw new Error("Replay verification did not produce matching run.start events");
+  }
+
+  let toolCalls = 0;
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let cacheReadTokens = 0;
+  let recordedCostUsd = 0;
+  let reason: string | undefined;
+  for (const event of replayEvents) {
+    if (event.type === "tool.call") toolCalls += 1;
+    inputTokens += event.cost?.inputTokens ?? 0;
+    outputTokens += event.cost?.outputTokens ?? 0;
+    cacheReadTokens += event.cost?.cacheReadTokens ?? 0;
+    recordedCostUsd += event.cost?.usd ?? 0;
+    if (event.type === "run.end") reason = (event.payload as EventPayload<"run.end">).reason;
+  }
+  const start = replayStart.payload as EventPayload<"run.start">;
+
+  return {
+    ...result.run,
+    mode: "deterministic_replay",
+    sourceRunId: sourceStart.runId,
+    sourceTracePath: options.sourceTracePath,
+    sourceDataDirectory: options.sourceDataDirectory ?? dirname(dirname(options.sourceTracePath)),
+    dataDirectory: options.targetDataDirectory,
+    tracePath: result.tracePath,
+    engine: start.engine,
+    model: start.model,
+    workspace: start.workspace,
+    eventsReplayed: replayEvents.length,
+    toolCalls,
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    recordedCostUsd,
+    liveProviderCalls: 0,
+    liveToolCalls: 0,
+    verified: true,
+    ...(reason === undefined ? {} : { reason }),
+  };
+}
+
+function exitCodeFor(summary: Pick<AgentRunResult, "status">): number {
   if (summary.status === "completed") return 0;
   if (summary.status === "aborted") return 3;
   return 1;
@@ -93,6 +208,7 @@ export function createProgram(dependencies: CliDependencies = {}): Command {
     process.exitCode = code;
   });
   const executeRun = dependencies.executeRun ?? executeLocalRun;
+  const runReplay = dependencies.executeReplay ?? executeReplay;
 
   const program = new Command()
     .name("gapmeter")
@@ -121,6 +237,30 @@ export function createProgram(dependencies: CliDependencies = {}): Command {
         } else {
           stdout(`${String(event.seq).padStart(4, "0")} ${event.ts} ${event.type} ${JSON.stringify(event.payload)}\n`);
         }
+      }
+    });
+
+  program
+    .command("replay")
+    .description("Deterministically replay a trace without provider or real tool calls")
+    .argument("<source-trace>", "source JSONL trace")
+    .option("--source-data-dir <directory>", "source blob root (defaults to the parent of traces/)")
+    .requiredOption("--data-dir <directory>", "target trace/blob directory")
+    .option("--json", "emit one JSON summary on stdout")
+    .action(async (sourceTrace: string, options: { sourceDataDir?: string; dataDir: string; json?: boolean }) => {
+      try {
+        const summary = await runReplay({
+          sourceTracePath: resolve(sourceTrace),
+          ...(options.sourceDataDir === undefined ? {} : { sourceDataDirectory: resolve(options.sourceDataDir) }),
+          targetDataDirectory: resolve(options.dataDir),
+        });
+        if (options.json) stdout(`${JSON.stringify(summary)}\n`);
+        else humanReplaySummary(summary, stdout, stderr);
+        setExitCode(exitCodeFor(summary));
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        stderr(`gapmeter: ${message}\n`);
+        setExitCode(1);
       }
     });
 
