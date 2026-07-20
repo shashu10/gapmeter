@@ -115,6 +115,25 @@ This is the billable step. The committed configuration supplies the model,
 task, turn limit, token limit, and cost cap. `PYTHONPATH` lets Harbor import the
 adapter from this checkout; it is unrelated to the provider key.
 
+### Success-first Sonnet run
+
+When establishing a working baseline matters more than minimizing cost, use
+the pinned Sonnet configuration. It still runs exactly one task once with no
+retry, but allows 32 turns, 32,768 output tokens per ordinary request, and a
+$5 hard run cap. The cap is a ceiling, not expected spend.
+
+```sh
+GAPMETER_JOB_DIR="./jobs/terminal-bench-2/regex-log-gapmeter-sonnet-success-$(date +%Y%m%d-%H%M%S)"
+
+PYTHONPATH="$(pwd -P)" harbor run \
+  -c evals/terminal-bench-2/harbor-sonnet-success.json \
+  --env-file .env \
+  -k 1 \
+  -n 1 \
+  --max-retries 0 \
+  --jobs-dir "$GAPMETER_JOB_DIR"
+```
+
 ## 5. Fast analysis
 
 Print the one-screen deterministic brief:

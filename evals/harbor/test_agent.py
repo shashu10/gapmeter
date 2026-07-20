@@ -519,6 +519,34 @@ class HarborConfigTests(unittest.TestCase):
         self.assertEqual(metadata["agent"]["maxTokens"], 4096)
         self.assertEqual(metadata["agent"]["maxUsd"], 0.15)
 
+    def test_success_first_sonnet_config_uses_one_pinned_trial_and_large_limits(self) -> None:
+        config_path = (
+            Path(__file__).resolve().parents[1]
+            / "terminal-bench-2"
+            / "harbor-sonnet-success.json"
+        )
+        config = JobConfig.model_validate_json(config_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(config.n_attempts, 1)
+        self.assertEqual(config.n_concurrent_trials, 1)
+        self.assertEqual(config.retry.max_retries, 0)
+        self.assertEqual(config.datasets[0].task_names, ["terminal-bench/regex-log"])
+        self.assertEqual(config.agents[0].model_name, "anthropic/claude-sonnet-5")
+        self.assertEqual(
+            config.agents[0].kwargs,
+            {
+                "engine_id": "claude-sonnet",
+                "max_turns": 32,
+                "max_tokens": 32768,
+                "max_usd": 5.0,
+                "allow_network": False,
+            },
+        )
+        self.assertEqual(
+            config.agents[0].env,
+            {"ANTHROPIC_API_KEY": "${ANTHROPIC_API_KEY}"},
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
