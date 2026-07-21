@@ -9,6 +9,7 @@ import {
   approximateTokenCount,
   endpointUrl,
   fetchJson,
+  fetchServerSentEvents,
   makeHeaders,
 } from "./http.ts";
 import type {
@@ -33,6 +34,17 @@ const OpenAIToolCallSchema = z.object({
   }).passthrough(),
 }).passthrough();
 
+const OpenAIUsageSchema = z.object({
+  prompt_tokens: z.number().int().nonnegative(),
+  completion_tokens: z.number().int().nonnegative(),
+  prompt_tokens_details: z.object({
+    cached_tokens: z.number().int().nonnegative().optional(),
+  }).passthrough().optional(),
+  completion_tokens_details: z.object({
+    reasoning_tokens: z.number().int().nonnegative().optional(),
+  }).passthrough().optional(),
+}).passthrough();
+
 const OpenAIResponseSchema = z.object({
   choices: z.array(z.object({
     finish_reason: z.string().nullable(),
@@ -43,16 +55,29 @@ const OpenAIResponseSchema = z.object({
       tool_calls: z.array(OpenAIToolCallSchema).optional(),
     }).passthrough(),
   }).passthrough()).min(1),
-  usage: z.object({
-    prompt_tokens: z.number().int().nonnegative(),
-    completion_tokens: z.number().int().nonnegative(),
-    prompt_tokens_details: z.object({
-      cached_tokens: z.number().int().nonnegative().optional(),
-    }).passthrough().optional(),
-    completion_tokens_details: z.object({
-      reasoning_tokens: z.number().int().nonnegative().optional(),
-    }).passthrough().optional(),
-  }).passthrough(),
+  usage: OpenAIUsageSchema,
+}).passthrough();
+
+const OpenAIStreamChunkSchema = z.object({
+  choices: z.array(z.object({
+    index: z.number().int().nonnegative(),
+    finish_reason: z.string().nullable().optional(),
+    delta: z.object({
+      role: z.literal("assistant").optional(),
+      content: z.string().nullable().optional(),
+      reasoning_content: z.string().nullable().optional(),
+      tool_calls: z.array(z.object({
+        index: z.number().int().nonnegative(),
+        id: z.string().optional(),
+        type: z.literal("function").optional(),
+        function: z.object({
+          name: z.string().optional(),
+          arguments: z.string().optional(),
+        }).passthrough().optional(),
+      }).passthrough()).optional(),
+    }).passthrough(),
+  }).passthrough()),
+  usage: OpenAIUsageSchema.nullable().optional(),
 }).passthrough();
 
 type OpenAIMessage = Record<string, unknown>;
@@ -75,7 +100,126 @@ export interface OpenAIEngineOptions {
   supportsTemperature?: boolean;
   systemAsUserMessage?: boolean;
   additiveReasoningTokens?: boolean;
+  stream?: boolean;
   fetch?: FetchLike;
+}
+
+interface OpenAIRequestResult {
+  envelope: unknown;
+  raw: unknown;
+}
+
+async function fetchOpenAIStream(options: {
+  engineId: string;
+  endpoint: string;
+  body: unknown;
+  headers: Headers;
+  fetch: FetchLike;
+  signal?: AbortSignal;
+  secrets?: ReadonlyArray<string | undefined>;
+}): Promise<OpenAIRequestResult> {
+  const chunks: unknown[] = [];
+  const content: string[] = [];
+  const reasoningContent: string[] = [];
+  const toolCalls = new Map<number, {
+    id: string;
+    name: string;
+    arguments: string;
+  }>();
+  let usage: z.infer<typeof OpenAIUsageSchema> | undefined;
+  let finishReason: string | null | undefined;
+
+  for await (const event of fetchServerSentEvents(options)) {
+    if (event.data.trim() === "[DONE]") continue;
+
+    let raw: unknown;
+    try {
+      raw = JSON.parse(event.data) as unknown;
+    } catch {
+      throw new EngineResponseError(
+        options.engineId,
+        `Engine ${options.engineId} returned invalid JSON in an OpenAI event stream`,
+      );
+    }
+
+    // Compatibility fallback for endpoints that ignore stream=true.
+    if (event.event === "response") return { envelope: raw, raw };
+
+    const parsed = OpenAIStreamChunkSchema.safeParse(raw);
+    if (!parsed.success) {
+      throw new EngineResponseError(
+        options.engineId,
+        `Engine ${options.engineId} returned an invalid OpenAI stream chunk: ${formatIssues(parsed.error)}`,
+      );
+    }
+    chunks.push(raw);
+    if (parsed.data.usage) usage = parsed.data.usage;
+
+    for (const choice of parsed.data.choices) {
+      if (choice.index !== 0) continue;
+      if (choice.finish_reason !== undefined && choice.finish_reason !== null) {
+        finishReason = choice.finish_reason;
+      }
+      if (choice.delta.content) content.push(choice.delta.content);
+      if (choice.delta.reasoning_content) {
+        reasoningContent.push(choice.delta.reasoning_content);
+      }
+      for (const delta of choice.delta.tool_calls ?? []) {
+        const accumulated = toolCalls.get(delta.index) ?? {
+          id: "",
+          name: "",
+          arguments: "",
+        };
+        if (delta.id !== undefined) accumulated.id = delta.id;
+        if (delta.function?.name !== undefined) {
+          accumulated.name += delta.function.name;
+        }
+        if (delta.function?.arguments !== undefined) {
+          accumulated.arguments += delta.function.arguments;
+        }
+        toolCalls.set(delta.index, accumulated);
+      }
+    }
+  }
+
+  if (!usage) {
+    throw new EngineResponseError(
+      options.engineId,
+      `Engine ${options.engineId} ended an OpenAI event stream without usage`,
+    );
+  }
+  if (finishReason === undefined || finishReason === null) {
+    throw new EngineResponseError(
+      options.engineId,
+      `Engine ${options.engineId} ended an OpenAI event stream without a finish reason`,
+    );
+  }
+
+  const text = content.join("");
+  const thinking = reasoningContent.join("");
+  const message = {
+    role: "assistant" as const,
+    content: text === "" ? null : text,
+    ...(thinking === "" ? {} : { reasoning_content: thinking }),
+    ...(toolCalls.size === 0
+      ? {}
+      : {
+          tool_calls: [...toolCalls.entries()]
+            .sort(([left], [right]) => left - right)
+            .map(([, call]) => ({
+              id: call.id,
+              type: "function" as const,
+              function: { name: call.name, arguments: call.arguments },
+            })),
+        }),
+  };
+  return {
+    envelope: {
+      choices: [{ index: 0, finish_reason: finishReason, message }],
+      usage,
+    },
+    raw: chunks,
+  };
 }
 
 function formatIssues(error: z.ZodError): string {
@@ -191,6 +335,7 @@ export class OpenAIChatCompletionsEngine implements Engine {
   readonly #supportsTemperature: boolean;
   readonly #systemAsUserMessage: boolean;
   readonly #additiveReasoningTokens: boolean;
+  readonly #stream: boolean;
   readonly #fetch: FetchLike;
 
   constructor(options: OpenAIEngineOptions) {
@@ -210,6 +355,7 @@ export class OpenAIChatCompletionsEngine implements Engine {
     this.#supportsTemperature = options.supportsTemperature ?? true;
     this.#systemAsUserMessage = options.systemAsUserMessage ?? false;
     this.#additiveReasoningTokens = options.additiveReasoningTokens ?? false;
+    this.#stream = options.stream ?? false;
     this.#fetch = options.fetch ?? globalThis.fetch;
 
     if (this.#auth !== "none" && !this.#apiKey) {
@@ -241,7 +387,7 @@ export class OpenAIChatCompletionsEngine implements Engine {
       ...params.extra,
       model: this.model,
       messages,
-      stream: false,
+      stream: this.#stream,
       [this.#maxTokensParam]: params.maxTokens ?? this.#defaultMaxTokens,
     };
 
@@ -251,6 +397,8 @@ export class OpenAIChatCompletionsEngine implements Engine {
     delete body.tools;
     delete body.tool_choice;
     delete body.parallel_tool_calls;
+    delete body.stream_options;
+    if (this.#stream) body.stream_options = { include_usage: true };
 
     if (req.tools.length > 0) {
       body.tools = req.tools.map((tool) => ({
@@ -278,7 +426,7 @@ export class OpenAIChatCompletionsEngine implements Engine {
       body.tool_choice = openAIToolChoice(params.toolChoice);
     }
 
-    const raw = await fetchJson({
+    const requestOptions = {
       engineId: this.id,
       endpoint: this.#endpoint,
       body,
@@ -291,9 +439,16 @@ export class OpenAIChatCompletionsEngine implements Engine {
       fetch: this.#fetch,
       signal,
       secrets: [this.#apiKey],
-    });
+    };
+    const request = this.#stream
+      ? await fetchOpenAIStream(requestOptions)
+      : {
+          envelope: await fetchJson(requestOptions),
+          raw: undefined,
+        };
+    const raw = request.raw ?? request.envelope;
 
-    const parsed = OpenAIResponseSchema.safeParse(raw);
+    const parsed = OpenAIResponseSchema.safeParse(request.envelope);
     if (!parsed.success) {
       throw new EngineResponseError(
         this.id,

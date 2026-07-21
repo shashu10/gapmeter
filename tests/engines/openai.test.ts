@@ -6,6 +6,23 @@ import {
   type FetchLike,
 } from "../../src/engines/index.ts";
 
+function openAISseResponse(data: unknown[]): Response {
+  const payload = data
+    .map((item) => `data: ${item === "[DONE]" ? item : JSON.stringify(item)}\n\n`)
+    .join("");
+  const encoded = new TextEncoder().encode(payload);
+  return new Response(new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (let offset = 0; offset < encoded.length; offset += 13) {
+        controller.enqueue(encoded.slice(offset, offset + 13));
+      }
+      controller.close();
+    },
+  }), {
+    headers: { "content-type": "text/event-stream" },
+  });
+}
+
 describe("OpenAI Chat Completions adapter", () => {
   test("serializes tools without streaming and preserves provider arg strings", async () => {
     let capturedUrl = "";
@@ -370,5 +387,110 @@ describe("OpenAI Chat Completions adapter", () => {
         },
       }],
     });
+  });
+
+  test("accumulates streamed reasoning, tool arguments, and final usage", async () => {
+    let capturedBody: Record<string, unknown> = {};
+    const engine = new OpenAIChatCompletionsEngine({
+      id: "streaming-openai",
+      model: "reasoning-model",
+      baseUrl: "https://streaming.test/v1",
+      apiKey: "secret",
+      stream: true,
+      additiveReasoningTokens: true,
+      fetch: async (_url, init) => {
+        capturedBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return openAISseResponse([
+          {
+            choices: [{
+              index: 0,
+              finish_reason: null,
+              delta: { role: "assistant", reasoning_content: "Inspect first. " },
+            }],
+          },
+          {
+            choices: [{
+              index: 0,
+              finish_reason: null,
+              delta: {
+                tool_calls: [{
+                  index: 0,
+                  id: "call-stream",
+                  type: "function",
+                  function: { name: "read_file", arguments: "{\"path\":" },
+                }],
+              },
+            }],
+          },
+          {
+            choices: [{
+              index: 0,
+              finish_reason: "tool_calls",
+              delta: {
+                reasoning_content: "Then respond.",
+                tool_calls: [{
+                  index: 0,
+                  function: { arguments: "\"README.md\"}" },
+                }],
+              },
+            }],
+          },
+          {
+            choices: [],
+            usage: {
+              prompt_tokens: 20,
+              completion_tokens: 6,
+              prompt_tokens_details: { cached_tokens: 2 },
+              completion_tokens_details: { reasoning_tokens: 4 },
+            },
+          },
+          "[DONE]",
+        ]);
+      },
+    });
+
+    const response = await engine.chat({
+      system: "Use tools.",
+      messages: [{ role: "user", content: "Inspect the readme" }],
+      tools: [{
+        name: "read_file",
+        inputSchema: {
+          type: "object",
+          properties: { path: { type: "string" } },
+          required: ["path"],
+        },
+      }],
+      params: {},
+    });
+
+    expect(capturedBody.stream).toBe(true);
+    expect(capturedBody.stream_options).toEqual({ include_usage: true });
+    expect(response).toMatchObject({
+      stopReason: "tool_calls",
+      toolCalls: [{
+        callId: "call-stream",
+        name: "read_file",
+        argsJson: "{\"path\":\"README.md\"}",
+      }],
+      usage: {
+        inputTokens: 18,
+        outputTokens: 10,
+        cacheReadTokens: 2,
+        reasoningTokens: 4,
+      },
+      assistantMessage: {
+        role: "assistant",
+        content: [{
+          type: "tool_call",
+          callId: "call-stream",
+          name: "read_file",
+          argsJson: "{\"path\":\"README.md\"}",
+        }],
+        providerData: {
+          openai: { reasoning_content: "Inspect first. Then respond." },
+        },
+      },
+    });
+    expect(Array.isArray(response.raw)).toBe(true);
   });
 });

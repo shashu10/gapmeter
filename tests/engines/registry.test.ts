@@ -78,6 +78,7 @@ describe("TOML engine registry", () => {
       dialect: {
         supportsTemperature: false,
         additiveReasoningTokens: true,
+        stream: true,
       },
       pricing: {
         inputPerMtok: 2,

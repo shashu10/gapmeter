@@ -19,6 +19,10 @@ reasoning_effort = "high"
 [dialect]
 strict_tool_schemas = false
 supports_temperature = false
+# xAI recommends streaming for long reasoning and agentic requests. It also
+# keeps the connection active while Grok thinks instead of waiting for one
+# buffered response behind an idle-socket boundary.
+stream = true
 # xAI Chat Completions reports reasoning_tokens separately from
 # completion_tokens, and both are billed at the output-token rate.
 additive_reasoning_tokens = true

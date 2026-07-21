@@ -294,7 +294,7 @@ export async function fetchJson(options: {
  * connections to an intermediary. Network failures after response headers are
  * normalized to the same transport error used by `fetchJson`.
  */
-export async function* fetchServerSentEvents(
+async function* fetchServerSentEventsOnce(
   options: JsonPostOptions,
 ): AsyncGenerator<ServerSentEvent> {
   const { response, safeEndpoint } = await postJson(options);
@@ -363,6 +363,43 @@ export async function* fetchServerSentEvents(
     }
     reader.releaseLock();
   }
+}
+
+export async function* fetchServerSentEvents(
+  options: JsonPostOptions,
+): AsyncGenerator<ServerSentEvent> {
+  const retry = normalizedRetryOptions(options.transportRetry);
+
+  for (let attempt = 1; attempt <= retry.maxAttempts; attempt += 1) {
+    let emitted = false;
+    try {
+      for await (const event of fetchServerSentEventsOnce(options)) {
+        emitted = true;
+        yield event;
+      }
+      return;
+    } catch (error) {
+      if (options.signal?.aborted) {
+        throw options.signal.reason ?? error;
+      }
+      // Once a stream has produced an event, replaying the request could
+      // duplicate provider work and produce an invalid accumulated response.
+      const shouldRetry = error instanceof EngineTransportError
+        && !emitted
+        && attempt < retry.maxAttempts;
+      if (!shouldRetry) {
+        if (error instanceof EngineTransportError && !emitted) {
+          throw exhaustedTransportError(error, attempt);
+        }
+        throw error;
+      }
+
+      const delayMs = retry.baseDelayMs * (2 ** (attempt - 1));
+      await waitForRetry(delayMs, options.signal);
+    }
+  }
+
+  throw new Error("Unreachable event-stream retry state");
 }
 
 export function approximateTokenCount(text: string, charsPerToken: number): number {

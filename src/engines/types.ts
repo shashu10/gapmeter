@@ -131,6 +131,8 @@ export interface EngineDialect {
   systemAsUserMessage?: boolean;
   /** Provider reports reasoning tokens outside its completion-token total. */
   additiveReasoningTokens?: boolean;
+  /** Use incremental SSE Chat Completions instead of one buffered JSON response. */
+  stream?: boolean;
   [key: string]: string | number | boolean | undefined;
 }
 
