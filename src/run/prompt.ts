@@ -33,16 +33,24 @@ export interface ResolvedSystemPrompt {
   content: string;
   source: "default" | "canonical_spec" | "custom";
   systemHash: string;
+  fragments: readonly ResolvedSystemPromptFragment[];
   specPath?: string;
   specHash?: string;
   renditionHash?: string;
 }
 
-export async function resolveSystemPrompt(options: {
+export interface ResolvedSystemPromptFragment {
+  path: string;
+  contentHash: string;
+}
+
+interface BaseSystemPrompt extends Omit<ResolvedSystemPrompt, "fragments"> {}
+
+async function resolveBaseSystemPrompt(options: {
   engineId: string;
   specPath?: string;
   systemPrompt?: string;
-}): Promise<ResolvedSystemPrompt> {
+}): Promise<BaseSystemPrompt> {
   if (options.systemPrompt !== undefined) {
     if (options.systemPrompt.trim().length === 0) throw new TypeError("systemPrompt must not be empty");
     return {
@@ -73,5 +81,39 @@ export async function resolveSystemPrompt(options: {
     specPath,
     specHash: rendition.specHash,
     renditionHash: rendition.renditionHash,
+  };
+}
+
+export async function resolveSystemPrompt(options: {
+  engineId: string;
+  specPath?: string;
+  systemPrompt?: string;
+  systemPromptFragmentPaths?: readonly string[];
+}): Promise<ResolvedSystemPrompt> {
+  const base = await resolveBaseSystemPrompt(options);
+  const fragments = await Promise.all((options.systemPromptFragmentPaths ?? []).map(async (path) => {
+    const resolvedPath = resolve(path);
+    const content = (await readFile(resolvedPath, "utf8")).trim();
+    if (content.length === 0) throw new TypeError(`system prompt fragment must not be empty: ${resolvedPath}`);
+    return {
+      content,
+      metadata: {
+        path: resolvedPath,
+        contentHash: sha256(content),
+      },
+    };
+  }));
+  const content = fragments.length === 0
+    ? base.content
+    : [
+        base.content,
+        "## Additional run-specific guidance",
+        fragments.map((fragment) => fragment.content).join("\n\n"),
+      ].join("\n\n");
+  return {
+    ...base,
+    content,
+    systemHash: sha256(content),
+    fragments: fragments.map((fragment) => fragment.metadata),
   };
 }

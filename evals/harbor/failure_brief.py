@@ -261,6 +261,9 @@ def _analyze_trace(path: Path, warnings: list[str]) -> dict[str, Any] | None:
     errors: list[dict[str, Any]] = []
     calls: dict[str, tuple[str, int | None]] = {}
     mutation_turns: list[int] = []
+    requested_deliverable_satisfied_turns: list[int] = []
+    validation_evidence_rejection_turns: list[int] = []
+    unresolved_completion_rejection_turns: list[int] = []
     max_no_progress: int | None = None
     current_turn: int | None = None
     last_turn: dict[str, Any] | None = None
@@ -275,6 +278,10 @@ def _analyze_trace(path: Path, warnings: list[str]) -> dict[str, Any] | None:
     expected_seq = 0
     run_id: str | None = None
     ended = False
+    required_deliverables_satisfied: bool | None = None
+    satisfied_deliverable_paths: list[str] | None = None
+    required_deliverable_paths: list[str] | None = None
+    affirmative_validation_completed: bool | None = None
 
     try:
         with path.open(encoding="utf-8") as source:
@@ -315,6 +322,9 @@ def _analyze_trace(path: Path, warnings: list[str]) -> dict[str, Any] | None:
                     if isinstance(orchestration, dict) and isinstance(orchestration.get("phase"), str):
                         last_phase = orchestration["phase"]
                         phases[last_phase] += 1
+                        paths = orchestration.get("requiredDeliverablePaths")
+                        if isinstance(paths, list) and all(isinstance(item, str) for item in paths):
+                            required_deliverable_paths = paths
                 elif event_type == "model.response":
                     last_response = {
                         "turn": current_turn,
@@ -344,6 +354,30 @@ def _analyze_trace(path: Path, warnings: list[str]) -> dict[str, Any] | None:
                     turn = payload.get("turn")
                     if payload.get("workspaceChanged") is True and isinstance(turn, int):
                         mutation_turns.append(turn)
+                    if payload.get("validationEvidenceRejected") is True and isinstance(turn, int):
+                        validation_evidence_rejection_turns.append(turn)
+                    if (
+                        payload.get("stopReason") == "unresolved_completion_response"
+                        and isinstance(turn, int)
+                    ):
+                        unresolved_completion_rejection_turns.append(turn)
+                    deliverables_satisfied = payload.get("requiredDeliverablesSatisfied")
+                    if isinstance(deliverables_satisfied, bool):
+                        if (
+                            deliverables_satisfied
+                            and required_deliverables_satisfied is not True
+                            and isinstance(turn, int)
+                        ):
+                            requested_deliverable_satisfied_turns.append(turn)
+                        required_deliverables_satisfied = deliverables_satisfied
+                    deliverable_paths = payload.get("satisfiedDeliverablePaths")
+                    if isinstance(deliverable_paths, list) and all(
+                        isinstance(item, str) for item in deliverable_paths
+                    ):
+                        satisfied_deliverable_paths = deliverable_paths
+                    validation_completed = payload.get("affirmativeValidationCompleted")
+                    if isinstance(validation_completed, bool):
+                        affirmative_validation_completed = validation_completed
                     no_progress = payload.get("consecutiveNoProgressTurns")
                     if isinstance(no_progress, int):
                         max_no_progress = no_progress if max_no_progress is None else max(max_no_progress, no_progress)
@@ -355,6 +389,10 @@ def _analyze_trace(path: Path, warnings: list[str]) -> dict[str, Any] | None:
                         "workspaceChanged": payload.get("workspaceChanged"),
                         "workspaceDiffersFromBaseline": payload.get("workspaceDiffersFromBaseline"),
                         "consecutiveNoProgressTurns": no_progress,
+                        "requiredDeliverablesSatisfied": deliverables_satisfied,
+                        "satisfiedDeliverablePaths": deliverable_paths,
+                        "affirmativeValidationCompleted": validation_completed,
+                        "validationEvidenceRejected": payload.get("validationEvidenceRejected"),
                     }
                 elif event_type == "context.evicted":
                     evictions += 1
@@ -400,6 +438,13 @@ def _analyze_trace(path: Path, warnings: list[str]) -> dict[str, Any] | None:
         "firstMutationTurn": mutation_turns[0] if mutation_turns else None,
         "lastMutationTurn": mutation_turns[-1] if mutation_turns else None,
         "maxNoProgressTurns": max_no_progress,
+        "requiredDeliverablesSatisfied": required_deliverables_satisfied,
+        "requiredDeliverablePaths": required_deliverable_paths,
+        "satisfiedDeliverablePaths": satisfied_deliverable_paths,
+        "affirmativeValidationCompleted": affirmative_validation_completed,
+        "requestedDeliverableSatisfiedTurns": requested_deliverable_satisfied_turns,
+        "validationEvidenceRejectionTurns": validation_evidence_rejection_turns,
+        "unresolvedCompletionRejectionTurns": unresolved_completion_rejection_turns,
         "lastTurn": last_turn,
         "lastResponse": last_response,
         "tools": {
@@ -545,6 +590,17 @@ def _analyze_trial(result_path: Path) -> dict[str, Any]:
         error = trace.get("tools", {}).get("lastError") if isinstance(trace.get("tools"), dict) else None
         if isinstance(error, dict) and error.get("turn") == turns:
             signals.append("final_tool_error")
+        if trace.get("validationEvidenceRejectionTurns"):
+            signals.append("validation_evidence_rejected")
+        if trace.get("unresolvedCompletionRejectionTurns"):
+            signals.append("unresolved_completion_rejected")
+        if trace.get("requiredDeliverablesSatisfied") is False:
+            signals.append("requested_deliverable_missing")
+        if (
+            trace.get("requiredDeliverablesSatisfied") is True
+            and trace.get("affirmativeValidationCompleted") is False
+        ):
+            signals.append("affirmative_validation_missing")
 
     return {
         "schemaVersion": 1,
@@ -672,8 +728,8 @@ def _format_value(value: Any) -> str:
     return str(value)
 
 
-def _paths(items: Iterable[dict[str, Any]]) -> str:
-    names = [str(item.get("path")) for item in items]
+def _paths(items: Iterable[dict[str, Any] | str]) -> str:
+    names = [item if isinstance(item, str) else str(item.get("path")) for item in items]
     if not names:
         return "none"
     visible = names[:5]
@@ -733,6 +789,25 @@ def render_failure_brief(brief: dict[str, Any]) -> str:
             lines.append(
                 f"  trajectory {phases} · mutations {mutations} · max no-progress {_format_value(trajectory.get('maxNoProgressTurns'))}"
             )
+            deliverables_satisfied = trajectory.get("requiredDeliverablesSatisfied")
+            if isinstance(deliverables_satisfied, bool):
+                deliverable_paths = trajectory.get("satisfiedDeliverablePaths") or []
+                required_paths = trajectory.get("requiredDeliverablePaths") or []
+                satisfied_turns = trajectory.get("requestedDeliverableSatisfiedTurns") or []
+                lines.append(
+                    f"  deliverables {'satisfied' if deliverables_satisfied else 'missing'} · "
+                    f"required {_paths(required_paths)} · satisfied {_paths(deliverable_paths)} · "
+                    f"first satisfied {_format_value(satisfied_turns[0] if satisfied_turns else None)} · "
+                    f"validated {_format_value(trajectory.get('affirmativeValidationCompleted'))}"
+                )
+            evidence_rejections = trajectory.get("validationEvidenceRejectionTurns") or []
+            unresolved_rejections = trajectory.get("unresolvedCompletionRejectionTurns") or []
+            if evidence_rejections or unresolved_rejections:
+                validation_text = ",".join(f"T{turn}" for turn in evidence_rejections) or "none"
+                unresolved_text = ",".join(f"T{turn}" for turn in unresolved_rejections) or "none"
+                lines.append(
+                    f"  recovery validation evidence rejected {validation_text} · unresolved completion rejected {unresolved_text}"
+                )
             last_response = trajectory.get("lastResponse") or {}
             last_error = trajectory.get("tools", {}).get("lastError")
             terminal = f"  terminal {_format_value(last_response.get('stopReason'))}"

@@ -50,6 +50,13 @@ class _LinuxArtifact:
     manifest: dict[str, Any]
 
 
+@dataclass(frozen=True)
+class _SystemPromptFragment:
+    name: str
+    content: str
+    sha256: str
+
+
 def _resolve_local_path(value: str | os.PathLike[str] | None, default: Path) -> Path:
     candidate = default if value is None else Path(value).expanduser()
     if not candidate.is_absolute():
@@ -206,6 +213,36 @@ def _summary_cost(summary: dict[str, Any]) -> float:
     return parsed
 
 
+def _system_prompt_fragments(value: Any) -> tuple[_SystemPromptFragment, ...]:
+    if value is None:
+        return ()
+    if not isinstance(value, list):
+        raise ValueError("system_prompt_fragments must be a list")
+    fragments: list[_SystemPromptFragment] = []
+    names: set[str] = set()
+    for raw in value:
+        if not isinstance(raw, dict):
+            raise ValueError("every system prompt fragment must be an object")
+        name = raw.get("name")
+        content = raw.get("content")
+        digest = raw.get("sha256")
+        if not isinstance(name, str) or not _ENGINE_ID.fullmatch(name):
+            raise ValueError("system prompt fragment name contains unsupported characters")
+        if name in names:
+            raise ValueError("system prompt fragment names must be unique")
+        if not isinstance(content, str) or not content.strip():
+            raise ValueError(f"system prompt fragment {name!r} must not be empty")
+        normalized = content.strip()
+        expected_digest = hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+        if not isinstance(digest, str) or digest != expected_digest:
+            raise ValueError(f"system prompt fragment {name!r} sha256 does not match its content")
+        names.add(name)
+        fragments.append(
+            _SystemPromptFragment(name=name, content=normalized, sha256=expected_digest)
+        )
+    return tuple(fragments)
+
+
 class GapmeterAgent(BaseInstalledAgent):
     """Install and execute a prebuilt Gapmeter binary in a Harbor task."""
 
@@ -223,6 +260,7 @@ class GapmeterAgent(BaseInstalledAgent):
         max_tokens: int | str | None = None,
         max_usd: float | int | str = 0.10,
         allow_network: bool | str = False,
+        system_prompt_fragments: list[dict[str, str]] | None = None,
         binary_path: str | os.PathLike[str] | None = None,
         manifest_path: str | os.PathLike[str] | None = None,
         artifacts_directory: str | os.PathLike[str] | None = None,
@@ -237,6 +275,7 @@ class GapmeterAgent(BaseInstalledAgent):
         self.max_tokens = None if max_tokens is None else _positive_integer("max_tokens", max_tokens)
         self.max_usd = _non_negative_float("max_usd", max_usd)
         self.allow_network = _boolean("allow_network", allow_network)
+        self.system_prompt_fragments = _system_prompt_fragments(system_prompt_fragments)
         if (binary_path is None) != (manifest_path is None):
             raise ValueError("binary_path and manifest_path must be provided together")
         if artifacts_directory is not None and binary_path is not None:
@@ -410,9 +449,27 @@ class GapmeterAgent(BaseInstalledAgent):
         local_instruction.write_text(instruction, encoding="utf-8")
         local_instruction.chmod(0o600)
         await environment.upload_file(local_instruction, "/installed-agent/instruction.md")
+        if self.system_prompt_fragments:
+            local_prompt_fragments = self.logs_dir / "system-prompt-fragments.md"
+            local_prompt_fragments.write_text(
+                "\n\n".join(fragment.content for fragment in self.system_prompt_fragments) + "\n",
+                encoding="utf-8",
+            )
+            local_prompt_fragments.chmod(0o600)
+            await environment.upload_file(
+                local_prompt_fragments,
+                "/installed-agent/system-prompt-fragments.md",
+            )
         await self.exec_as_root(
             environment,
-            command="chmod 0644 /installed-agent/instruction.md",
+            command=(
+                "chmod 0644 /installed-agent/instruction.md"
+                + (
+                    " /installed-agent/system-prompt-fragments.md"
+                    if self.system_prompt_fragments
+                    else ""
+                )
+            ),
         )
 
         run_environment = {

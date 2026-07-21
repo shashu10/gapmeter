@@ -188,6 +188,9 @@ fi
 if [[ "${GAPMETER_HARBOR_ALLOW_NETWORK:-false}" == true ]]; then
   command+=(--allow-network)
 fi
+if [[ -r "${agent_root}/system-prompt-fragments.md" ]]; then
+  command+=(--system-prompt-fragment "${agent_root}/system-prompt-fragments.md")
+fi
 command+=(-- "${instruction}")
 
 run_started=true

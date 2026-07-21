@@ -76,6 +76,10 @@ function nonNegativeNumber(value: string): number {
   return parsed;
 }
 
+function collectString(value: string, previous: string[]): string[] {
+  return [...previous, value];
+}
+
 function configurationError(error: unknown): boolean {
   return error instanceof LocalRunConfigurationError
     || error instanceof WorkspacePreparationError
@@ -289,6 +293,12 @@ export function createProgram(dependencies: CliDependencies = {}): Command {
     .option("--profiles <directory>", "engine profile directory")
     .option("--data-dir <directory>", "trace/blob directory outside the workspace")
     .option("--spec <path>", "canonical YAML agent spec")
+    .option(
+      "--system-prompt-fragment <path>",
+      "append a system-prompt fragment from a file; may be repeated",
+      collectString,
+      [],
+    )
     .option("--max-turns <number>", "maximum model turns", positiveInteger, DEFAULT_MAX_TURNS)
     .option("--max-tokens <number>", "maximum output tokens per model call", positiveInteger)
     .option("--max-usd <amount>", "stop after crossing this estimated USD cost", nonNegativeNumber, DEFAULT_MAX_USD)
@@ -303,6 +313,7 @@ export function createProgram(dependencies: CliDependencies = {}): Command {
         profiles?: string;
         dataDir?: string;
         spec?: string;
+        systemPromptFragment: string[];
         maxTurns: number;
         maxTokens?: number;
         maxUsd: number;
@@ -326,6 +337,9 @@ export function createProgram(dependencies: CliDependencies = {}): Command {
         ...(options.profiles === undefined ? {} : { profilesDirectory: options.profiles }),
         ...(options.dataDir === undefined ? {} : { dataDirectory: options.dataDir }),
         ...(options.spec === undefined ? {} : { specPath: options.spec }),
+        ...(options.systemPromptFragment.length === 0
+          ? {}
+          : { systemPromptFragmentPaths: options.systemPromptFragment }),
         ...(options.maxTokens === undefined ? {} : { maxTokens: options.maxTokens }),
       };
 

@@ -282,6 +282,34 @@ class GapmeterAgentTests(unittest.IsolatedAsyncioTestCase):
         launcher = environment.commands[-1]
         self.assertNotIn("GAPMETER_HARBOR_MAX_TOKENS", launcher["env"])
 
+    async def test_stages_composed_system_prompt_fragments_as_data_not_shell_source(self) -> None:
+        content = "Stay in /app.\nDo not inspect Git."
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        agent = self.fixture.agent(
+            system_prompt_fragments=[
+                {"name": "terminal-bench", "content": content, "sha256": digest}
+            ]
+        )
+        environment = FakeEnvironment()
+        await agent.run("task", environment, AgentContext())  # type: ignore[arg-type]
+
+        uploaded = next(
+            source
+            for source, target in environment.uploads
+            if target == "/installed-agent/system-prompt-fragments.md"
+        )
+        self.assertEqual(uploaded.read_text(encoding="utf-8"), content + "\n")
+        launcher = environment.commands[-1]
+        self.assertNotIn(content, launcher["command"])
+        self.assertNotIn(content, json.dumps(launcher["env"]))
+
+        with self.assertRaisesRegex(ValueError, "sha256 does not match"):
+            self.fixture.agent(
+                system_prompt_fragments=[
+                    {"name": "terminal-bench", "content": content, "sha256": "0" * 64}
+                ]
+            )
+
     async def test_rejects_launcher_infrastructure_failure(self) -> None:
         agent = self.fixture.agent()
         environment = FakeEnvironment(launcher_exit=70)
@@ -374,6 +402,7 @@ class GapmeterAgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("core.hooksPath=/dev/null", launcher)
         self.assertIn("commit --quiet --allow-empty --no-verify", launcher)
         self.assertIn('command+=(-- "${instruction}")', launcher)
+        self.assertIn('command+=(--system-prompt-fragment', launcher)
         self.assertIn("${effective_exit} -eq 3", launcher)
         self.assertNotIn("eval ", launcher)
 

@@ -53,4 +53,34 @@ describe("local agent guidance", () => {
       await rm(directory, { recursive: true, force: true });
     }
   });
+
+  test("appends ordered run-specific fragments without changing the default prompt", async () => {
+    const directory = await mkdtemp(join(tmpdir(), "gapmeter-prompt-fragment-test-"));
+    const firstPath = join(directory, "first.md");
+    const secondPath = join(directory, "second.md");
+    try {
+      await Promise.all([
+        writeFile(firstPath, "Stay inside the benchmark workspace.\n", "utf8"),
+        writeFile(secondPath, "Skip irrelevant environment probes.\n", "utf8"),
+      ]);
+      const plain = await resolveSystemPrompt({ engineId: "claude-haiku" });
+      const resolved = await resolveSystemPrompt({
+        engineId: "claude-haiku",
+        systemPromptFragmentPaths: [firstPath, secondPath],
+      });
+
+      expect(plain.content).toBe(DEFAULT_LOCAL_SYSTEM_PROMPT);
+      expect(plain.fragments).toEqual([]);
+      expect(resolved.content).toStartWith(DEFAULT_LOCAL_SYSTEM_PROMPT);
+      expect(resolved.content).toContain("## Additional run-specific guidance");
+      expect(resolved.content.indexOf("Stay inside")).toBeLessThan(
+        resolved.content.indexOf("Skip irrelevant"),
+      );
+      expect(resolved.fragments.map((fragment) => fragment.path)).toEqual([firstPath, secondPath]);
+      expect(resolved.fragments.every((fragment) => fragment.contentHash.length === 64)).toBe(true);
+      expect(resolved.systemHash).not.toBe(plain.systemHash);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
 });

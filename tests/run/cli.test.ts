@@ -84,6 +84,10 @@ describe("run CLI adapter", () => {
       "--max-usd",
       "0.5",
       "--allow-network",
+      "--system-prompt-fragment",
+      "./prompts/terminal-bench.md",
+      "--system-prompt-fragment",
+      "./prompts/no-git.md",
     ]);
 
     expect(received).toMatchObject({
@@ -95,6 +99,10 @@ describe("run CLI adapter", () => {
       maxTokens: 900,
       maxUsd: 0.5,
       allowNetwork: true,
+      systemPromptFragmentPaths: [
+        "./prompts/terminal-bench.md",
+        "./prompts/no-git.md",
+      ],
     });
     expect(exitCode).toBe(0);
     expect(stdout.join("")).toBe("Done\n");

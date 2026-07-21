@@ -160,7 +160,11 @@ class FailureBriefFixture:
                 },
             ),
             _event(7, "turn.start", {"turn": 2}),
-            _event(8, "model.request", {"orchestration": {"phase": "finalize"}}),
+            _event(
+                8,
+                "model.request",
+                {"orchestration": {"phase": "finalize", "requiredDeliverablePaths": ["answer.txt"]}},
+            ),
             _event(9, "context.evicted", {"source": "history"}),
             _event(10, "context.compacted", {"beforeBytes": 10, "afterBytes": 5}),
             _event(
@@ -190,6 +194,10 @@ class FailureBriefFixture:
                     "workspaceChanged": False,
                     "workspaceDiffersFromBaseline": True,
                     "consecutiveNoProgressTurns": 1,
+                    "requiredDeliverablesSatisfied": False,
+                    "satisfiedDeliverablePaths": [],
+                    "affirmativeValidationCompleted": False,
+                    "validationEvidenceRejected": True,
                 },
             ),
             _event(16, "run.end", {"status": "aborted", "reason": "Maximum turn count (2) reached"}),
@@ -212,10 +220,21 @@ class FailureBriefTests(unittest.TestCase):
             self.assertEqual(trial["verifier"]["failures"][0]["assertion"], "AssertionError: expected 2, got 1")
             self.assertEqual(trial["trajectory"]["phaseTurns"], {"work": 1, "finalize": 1})
             self.assertEqual(trial["trajectory"]["mutationTurns"], [1])
+            self.assertFalse(trial["trajectory"]["requiredDeliverablesSatisfied"])
+            self.assertEqual(trial["trajectory"]["requiredDeliverablePaths"], ["answer.txt"])
+            self.assertEqual(trial["trajectory"]["satisfiedDeliverablePaths"], [])
+            self.assertFalse(trial["trajectory"]["affirmativeValidationCompleted"])
+            self.assertEqual(trial["trajectory"]["validationEvidenceRejectionTurns"], [2])
             self.assertEqual(trial["trajectory"]["tools"]["lastError"]["tool"], "bash")
             self.assertEqual([item["path"] for item in trial["workspace"]["added"]], ["answer.txt"])
             self.assertIn("final_response_truncated", trial["signals"])
+            self.assertIn("validation_evidence_rejected", trial["signals"])
+            self.assertIn("requested_deliverable_missing", trial["signals"])
             self.assertIn("failure test_output · AssertionError: expected 2, got 1", render_failure_brief(brief))
+            self.assertIn(
+                "deliverables missing · required answer.txt · satisfied none · first satisfied none · validated no",
+                render_failure_brief(brief),
+            )
 
     def test_preserves_exact_reward_semantics_and_comparison_deltas(self) -> None:
         with tempfile.TemporaryDirectory(prefix="gapmeter-brief-before-") as before_temp, tempfile.TemporaryDirectory(

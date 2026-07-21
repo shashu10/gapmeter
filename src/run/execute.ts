@@ -71,6 +71,7 @@ export interface LocalRunOptions {
   dataDirectory?: string;
   specPath?: string;
   systemPrompt?: string;
+  systemPromptFragmentPaths?: readonly string[];
   maxTurns?: number;
   maxTokens?: number;
   maxUsd?: number;
@@ -307,6 +308,7 @@ export async function executeLocalRun(
     engineId,
     specPath: input.specPath,
     systemPrompt: input.systemPrompt,
+    systemPromptFragmentPaths: input.systemPromptFragmentPaths,
   });
   const params = resolvedParams(profile, maxTokens);
   const factoryOptions: EngineFactoryOptions = { env, fetch: dependencies.fetch };
@@ -362,6 +364,7 @@ export async function executeLocalRun(
       ...(prompt.specPath === undefined ? {} : { specPath: prompt.specPath }),
       ...(prompt.specHash === undefined ? {} : { specHash: prompt.specHash }),
       ...(prompt.renditionHash === undefined ? {} : { renditionHash: prompt.renditionHash }),
+      fragments: prompt.fragments,
     },
   };
   const session = await RunSession.create({

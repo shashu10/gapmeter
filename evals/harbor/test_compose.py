@@ -15,20 +15,23 @@ from harbor.models.job.config import JobConfig
 
 from evals.harbor.compose import (
     DEFAULT_BENCHMARK,
+    DEFAULT_PROMPTS_DIRECTORY,
     DEFAULT_PRESETS_DIRECTORY,
     DEFAULT_PROFILES_DIRECTORY,
     list_engine_profiles,
+    list_prompt_fragments,
     list_run_envelopes,
     load_engine_profile,
+    load_prompt_fragment,
     load_run_envelope,
     resolve_run,
 )
 from evals.harbor.run import _env_file_has_credential, main as run_main
 
 
-DATASET_NAME = "terminal-bench/terminal-bench-2"
-DATASET_DIGEST = "sha256:c6fc2e2382c1dbae99b2d5ecd2f4f4a60c3c01e0d84642d69b4afd92e99d078b"
-TASK_NAME = "terminal-bench/regex-log"
+DATASET_NAME = "terminal-bench/terminal-bench-2-1"
+DATASET_DIGEST = "sha256:7d7bdc1cbedad549fc1140404bd4dc45e5fd0ea7c4186773687d177ad3a0699a"
+TASK_NAME = "terminal-bench/schemelike-metacircular-eval"
 
 
 def _read_json(path: Path) -> dict[str, Any]:
@@ -130,6 +133,44 @@ class CompositionMatrixTests(unittest.TestCase):
                     self.assertEqual(config.datasets[0].ref, DATASET_DIGEST)
                     self.assertEqual(config.datasets[0].task_names, [TASK_NAME])
 
+    def test_terminal_bench_prompt_is_an_explicit_composable_agent_dimension(self) -> None:
+        fragment = load_prompt_fragment("terminal-bench")
+        resolved = resolve_run(
+            engine_id="claude-haiku",
+            preset="smoke",
+            prompt_fragments=("terminal-bench",),
+        )
+        config = JobConfig.model_validate(resolved.config)
+        configured = config.agents[0].kwargs["system_prompt_fragments"]
+
+        self.assertEqual(resolved.prompt_fragments, (fragment,))
+        self.assertEqual(
+            configured,
+            [
+                {
+                    "name": "terminal-bench",
+                    "content": fragment.content,
+                    "sha256": fragment.sha256,
+                }
+            ],
+        )
+        self.assertIn("do not create scratch files in `/tmp`", fragment.content)
+        self.assertIn("Do not run `git status`", fragment.content)
+        self.assertIn("not a production deployment", fragment.content)
+        self.assertIn("create at most one", fragment.content)
+        self.assertIn("do not accumulate `test_v2`", fragment.content)
+        self.assertEqual(len(fragment.sha256), 64)
+
+        without_fragment = resolve_run(engine_id="claude-haiku", preset="smoke")
+        plain_agent = JobConfig.model_validate(without_fragment.config).agents[0]
+        self.assertNotIn("system_prompt_fragments", plain_agent.kwargs)
+
+    def test_prompt_catalog_matches_the_prompt_directory(self) -> None:
+        self.assertEqual(
+            len(list_prompt_fragments()),
+            len(list(DEFAULT_PROMPTS_DIRECTORY.glob("*.md"))),
+        )
+
     def test_explicit_run_values_override_the_preset_and_profile_default(self) -> None:
         profile = list_engine_profiles()[0]
         selected_jobs_dir = Path("jobs/custom/override-trial")
@@ -224,6 +265,13 @@ class CompositionMatrixTests(unittest.TestCase):
                 resolved["agents"][0]["model_name"],
                 "anthropic/claude-sonnet-5",
             )
+            self.assertEqual(
+                [
+                    fragment["name"]
+                    for fragment in resolved["agents"][0]["kwargs"]["system_prompt_fragments"]
+                ],
+                ["terminal-bench"],
+            )
             command = execute.call_args.args[0]
             self.assertEqual(
                 command,
@@ -237,6 +285,40 @@ class CompositionMatrixTests(unittest.TestCase):
                 ],
             )
 
+    def test_runner_can_remove_terminal_bench_prompt_fragments(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gapmeter-runner-no-prompt-test-") as temporary:
+            root = Path(temporary)
+            jobs_dir = root / "jobs"
+            env_file = root / ".env"
+            env_file.write_text("ANTHROPIC_API_KEY=test-value\n", encoding="utf-8")
+
+            with (
+                patch("evals.harbor.run.shutil.which", return_value="/test/bin/harbor"),
+                patch("evals.harbor.run.subprocess.run") as execute,
+            ):
+                execute.return_value.returncode = 0
+                with redirect_stdout(io.StringIO()):
+                    status = run_main(
+                        [
+                            "--engine",
+                            "claude-haiku",
+                            "--preset",
+                            "smoke",
+                            "--jobs-dir",
+                            str(jobs_dir),
+                            "--env-file",
+                            str(env_file),
+                            "--no-prompt-fragments",
+                        ]
+                    )
+
+            self.assertEqual(status, 0)
+            resolved = _read_json(jobs_dir / "resolved-harbor-config.json")
+            self.assertNotIn(
+                "system_prompt_fragments",
+                resolved["agents"][0]["kwargs"],
+            )
+
 
 class InvalidCompositionInputTests(unittest.TestCase):
     def test_rejects_unsafe_or_missing_profile_and_preset_names(self) -> None:
@@ -248,6 +330,18 @@ class InvalidCompositionInputTests(unittest.TestCase):
             load_run_envelope("../success")
         with self.assertRaisesRegex(ValueError, "Could not read run preset"):
             load_run_envelope("not-installed")
+        with self.assertRaisesRegex(ValueError, "prompt fragment name contains unsupported"):
+            load_prompt_fragment("../secret")
+        with self.assertRaisesRegex(ValueError, "Could not read prompt fragment"):
+            load_prompt_fragment("not-installed")
+
+    def test_rejects_duplicate_prompt_fragments(self) -> None:
+        with self.assertRaisesRegex(ValueError, "prompt fragment names must be unique"):
+            resolve_run(
+                engine_id="claude-haiku",
+                preset="smoke",
+                prompt_fragments=("terminal-bench", "terminal-bench"),
+            )
 
     def test_rejects_invalid_run_overrides(self) -> None:
         engine_id = list_engine_profiles()[0].id

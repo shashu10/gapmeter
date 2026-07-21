@@ -17,6 +17,7 @@ from evals.harbor.compose import (
     DEFAULT_BENCHMARK,
     REPOSITORY_ROOT,
     list_engine_profiles,
+    list_prompt_fragments,
     list_run_envelopes,
     resolve_run,
 )
@@ -37,7 +38,7 @@ def _token_limit(value: str) -> int | str:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Compose a static benchmark, an engine profile, and a run preset, "
+            "Compose a static benchmark, an engine profile, a run preset, and optional prompt fragments, "
             "then launch one reproducible Harbor job."
         )
     )
@@ -68,6 +69,22 @@ def _parser() -> argparse.ArgumentParser:
         default=None,
         help="override the selected preset's agent-network policy",
     )
+    prompt_group = parser.add_mutually_exclusive_group()
+    prompt_group.add_argument(
+        "--prompt-fragment",
+        action="append",
+        dest="prompt_fragments",
+        metavar="NAME",
+        help=(
+            "append evals/harbor/prompts/NAME.md; repeat to compose several; "
+            "explicit values replace the Terminal-Bench default"
+        ),
+    )
+    prompt_group.add_argument(
+        "--no-prompt-fragments",
+        action="store_true",
+        help="disable all benchmark-specific system-prompt guidance",
+    )
     parser.add_argument(
         "--analyze",
         action="store_true",
@@ -80,10 +97,11 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--list-engines", action="store_true")
     parser.add_argument("--list-presets", action="store_true")
+    parser.add_argument("--list-prompts", action="store_true")
     return parser
 
 
-def _print_catalog(*, engines: bool, presets: bool) -> None:
+def _print_catalog(*, engines: bool, presets: bool, prompts: bool) -> None:
     if engines:
         print("ENGINE\tPROVIDER/MODEL\tDEFAULT OUTPUT TOKENS\tAPI KEY")
         for profile in list_engine_profiles():
@@ -100,6 +118,12 @@ def _print_catalog(*, engines: bool, presets: bool) -> None:
                 f"{envelope.name}\t{envelope.max_turns}\t{envelope.max_tokens}\t"
                 f"{envelope.max_usd:g}\t{str(envelope.allow_network).lower()}"
             )
+    if (engines or presets) and prompts:
+        print()
+    if prompts:
+        print("PROMPT FRAGMENT\tSHA256")
+        for fragment in list_prompt_fragments():
+            print(f"{fragment.name}\t{fragment.sha256}")
 
 
 def _display_path(path: Path) -> str:
@@ -132,11 +156,24 @@ def _env_file_has_credential(path: Path, name: str) -> bool:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
-    if args.list_engines or args.list_presets:
-        _print_catalog(engines=args.list_engines, presets=args.list_presets)
+    if args.list_engines or args.list_presets or args.list_prompts:
+        _print_catalog(
+            engines=args.list_engines,
+            presets=args.list_presets,
+            prompts=args.list_prompts,
+        )
         return 0
     if not args.engine:
-        parser.error("--engine is required unless listing engines or presets")
+        parser.error("--engine is required unless listing engines, presets, or prompts")
+
+    if args.no_prompt_fragments:
+        selected_prompt_fragments: tuple[str, ...] = ()
+    elif args.prompt_fragments is not None:
+        selected_prompt_fragments = tuple(args.prompt_fragments)
+    elif args.benchmark.resolve() == DEFAULT_BENCHMARK.resolve():
+        selected_prompt_fragments = ("terminal-bench",)
+    else:
+        selected_prompt_fragments = ()
 
     try:
         resolved = resolve_run(
@@ -149,6 +186,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_usd=args.max_usd,
             allow_network=args.allow_network,
             task_name=args.task,
+            prompt_fragments=selected_prompt_fragments,
         )
     except ValueError as error:
         parser.error(str(error))
@@ -197,6 +235,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"benchmark  {_display_path(resolved.benchmark_path)}")
     print(f"engine     {resolved.profile.id} ({resolved.profile.harbor_model})")
     print(f"preset     {resolved.envelope.name}")
+    print(
+        "prompts    "
+        + (", ".join(fragment.name for fragment in resolved.prompt_fragments) or "none")
+    )
     limits = config["agents"][0]["kwargs"]  # type: ignore[index]
     print(
         "limits     "

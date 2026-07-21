@@ -5,6 +5,7 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
+import hashlib
 import json
 import math
 import re
@@ -14,8 +15,12 @@ from typing import Any
 
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
-DEFAULT_BENCHMARK = REPOSITORY_ROOT / "evals/terminal-bench-2/harbor-regex-log.json"
+DEFAULT_BENCHMARK = (
+    REPOSITORY_ROOT
+    / "evals/terminal-bench-2-1/harbor-schemelike-metacircular-eval.json"
+)
 DEFAULT_PRESETS_DIRECTORY = REPOSITORY_ROOT / "evals/harbor/presets"
+DEFAULT_PROMPTS_DIRECTORY = REPOSITORY_ROOT / "evals/harbor/prompts"
 DEFAULT_PROFILES_DIRECTORY = REPOSITORY_ROOT / "profiles"
 
 _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -49,10 +54,19 @@ class RunEnvelope:
 
 
 @dataclass(frozen=True)
+class PromptFragment:
+    name: str
+    content: str
+    sha256: str
+    path: Path
+
+
+@dataclass(frozen=True)
 class ResolvedRun:
     benchmark_path: Path
     profile: EngineProfile
     envelope: RunEnvelope
+    prompt_fragments: tuple[PromptFragment, ...]
     jobs_dir: Path
     config: dict[str, Any]
 
@@ -170,6 +184,27 @@ def load_run_envelope(
     )
 
 
+def load_prompt_fragment(
+    name: str,
+    prompts_directory: Path = DEFAULT_PROMPTS_DIRECTORY,
+) -> PromptFragment:
+    if not _SAFE_ID.fullmatch(name):
+        raise ValueError("prompt fragment name contains unsupported characters")
+    path = (prompts_directory / f"{name}.md").resolve()
+    try:
+        content = path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeError) as error:
+        raise ValueError(f"Could not read prompt fragment: {path}") from error
+    if not content:
+        raise ValueError(f"prompt fragment must not be empty: {path}")
+    return PromptFragment(
+        name=name,
+        content=content,
+        sha256=hashlib.sha256(content.encode("utf-8")).hexdigest(),
+        path=path,
+    )
+
+
 def list_engine_profiles(
     profiles_directory: Path = DEFAULT_PROFILES_DIRECTORY,
 ) -> list[EngineProfile]:
@@ -186,6 +221,15 @@ def list_run_envelopes(
     for path in sorted(presets_directory.glob("*.json")):
         envelopes.append(load_run_envelope(path.stem, presets_directory))
     return envelopes
+
+
+def list_prompt_fragments(
+    prompts_directory: Path = DEFAULT_PROMPTS_DIRECTORY,
+) -> list[PromptFragment]:
+    return [
+        load_prompt_fragment(path.stem, prompts_directory)
+        for path in sorted(prompts_directory.glob("*.md"))
+    ]
 
 
 def _default_jobs_dir(
@@ -234,6 +278,8 @@ def resolve_run(
     benchmark_path: Path = DEFAULT_BENCHMARK,
     profiles_directory: Path = DEFAULT_PROFILES_DIRECTORY,
     presets_directory: Path = DEFAULT_PRESETS_DIRECTORY,
+    prompts_directory: Path = DEFAULT_PROMPTS_DIRECTORY,
+    prompt_fragments: tuple[str, ...] = (),
     jobs_dir: Path | None = None,
     max_turns: int | None = None,
     max_tokens: int | str | None = None,
@@ -259,6 +305,11 @@ def resolve_run(
 
     profile = load_engine_profile(engine_id, profiles_directory)
     envelope = load_run_envelope(preset, presets_directory)
+    loaded_prompt_fragments = tuple(
+        load_prompt_fragment(name, prompts_directory) for name in prompt_fragments
+    )
+    if len({fragment.name for fragment in loaded_prompt_fragments}) != len(loaded_prompt_fragments):
+        raise ValueError("prompt fragment names must be unique")
     resolved_turns = envelope.max_turns if max_turns is None else _positive_integer(
         max_turns, "max_turns"
     )
@@ -283,17 +334,27 @@ def resolve_run(
     resolved = deepcopy(benchmark)
     resolved["job_name"] = _job_name(resolved, engine_id, preset)
     resolved["jobs_dir"] = str(selected_jobs_dir)
+    agent_kwargs: dict[str, Any] = {
+        "engine_id": profile.id,
+        "max_turns": resolved_turns,
+        "max_tokens": resolved_tokens,
+        "max_usd": resolved_usd,
+        "allow_network": resolved_network,
+    }
+    if loaded_prompt_fragments:
+        agent_kwargs["system_prompt_fragments"] = [
+            {
+                "name": fragment.name,
+                "content": fragment.content,
+                "sha256": fragment.sha256,
+            }
+            for fragment in loaded_prompt_fragments
+        ]
     resolved["agents"] = [
         {
             "import_path": "evals.harbor.agent:GapmeterAgent",
             "model_name": profile.harbor_model,
-            "kwargs": {
-                "engine_id": profile.id,
-                "max_turns": resolved_turns,
-                "max_tokens": resolved_tokens,
-                "max_usd": resolved_usd,
-                "allow_network": resolved_network,
-            },
+            "kwargs": agent_kwargs,
             "env": {
                 profile.api_key_env: f"${{{profile.api_key_env}}}",
             },
@@ -303,6 +364,7 @@ def resolve_run(
         benchmark_path=benchmark_path,
         profile=profile,
         envelope=envelope,
+        prompt_fragments=loaded_prompt_fragments,
         jobs_dir=selected_jobs_dir,
         config=resolved,
     )
