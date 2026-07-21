@@ -6,6 +6,8 @@ import {
 import type { EngineAuth, FetchLike } from "./types.ts";
 
 const MAX_ERROR_BODY_CHARS = 2_048;
+const DEFAULT_TRANSPORT_MAX_ATTEMPTS = 3;
+const DEFAULT_TRANSPORT_RETRY_BASE_DELAY_MS = 500;
 
 export interface ServerSentEvent {
   event?: string;
@@ -20,6 +22,14 @@ interface JsonPostOptions {
   fetch: FetchLike;
   signal?: AbortSignal;
   secrets?: ReadonlyArray<string | undefined>;
+  transportRetry?: TransportRetryOptions;
+}
+
+export interface TransportRetryOptions {
+  /** Total attempts, including the initial request. Defaults to 3. */
+  maxAttempts?: number;
+  /** Delay before the second attempt; later delays double. Defaults to 500ms. */
+  baseDelayMs?: number;
 }
 
 export interface AuthOptions {
@@ -151,6 +161,51 @@ async function assertHttpOk(
   });
 }
 
+function normalizedRetryOptions(options: TransportRetryOptions | undefined): {
+  maxAttempts: number;
+  baseDelayMs: number;
+} {
+  return {
+    maxAttempts: Math.max(
+      1,
+      Math.floor(options?.maxAttempts ?? DEFAULT_TRANSPORT_MAX_ATTEMPTS),
+    ),
+    baseDelayMs: Math.max(
+      0,
+      options?.baseDelayMs ?? DEFAULT_TRANSPORT_RETRY_BASE_DELAY_MS,
+    ),
+  };
+}
+
+async function waitForRetry(delayMs: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) throw signal.reason ?? new Error("Request aborted");
+  if (delayMs === 0) return;
+
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, delayMs);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason ?? new Error("Request aborted"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function exhaustedTransportError(
+  error: EngineTransportError,
+  attempts: number,
+): EngineTransportError {
+  if (attempts === 1) return error;
+  return new EngineTransportError(
+    error.engineId,
+    error.endpoint,
+    `${error.message} (after ${attempts} attempts)`,
+  );
+}
+
 function parseServerSentEvent(frame: string): ServerSentEvent | undefined {
   let event: string | undefined;
   const data: string[] = [];
@@ -194,19 +249,43 @@ export async function fetchJson(options: {
   fetch: FetchLike;
   signal?: AbortSignal;
   secrets?: ReadonlyArray<string | undefined>;
+  transportRetry?: TransportRetryOptions;
 }): Promise<unknown> {
-  const { response, safeEndpoint } = await postJson(options);
-  await assertHttpOk(options, response, safeEndpoint);
-  const responseText = await readResponseText(options, response, safeEndpoint);
+  const retry = normalizedRetryOptions(options.transportRetry);
 
-  try {
-    return JSON.parse(responseText) as unknown;
-  } catch {
-    throw new EngineResponseError(
-      options.engineId,
-      `Engine ${options.engineId} returned a non-JSON response from ${safeEndpoint}`,
-    );
+  for (let attempt = 1; attempt <= retry.maxAttempts; attempt += 1) {
+    try {
+      const { response, safeEndpoint } = await postJson(options);
+      await assertHttpOk(options, response, safeEndpoint);
+      const responseText = await readResponseText(options, response, safeEndpoint);
+
+      try {
+        return JSON.parse(responseText) as unknown;
+      } catch {
+        throw new EngineResponseError(
+          options.engineId,
+          `Engine ${options.engineId} returned a non-JSON response from ${safeEndpoint}`,
+        );
+      }
+    } catch (error) {
+      if (options.signal?.aborted) {
+        throw options.signal.reason ?? error;
+      }
+      const shouldRetry = error instanceof EngineTransportError
+        && attempt < retry.maxAttempts;
+      if (!shouldRetry) {
+        if (error instanceof EngineTransportError) {
+          throw exhaustedTransportError(error, attempt);
+        }
+        throw error;
+      }
+
+      const delayMs = retry.baseDelayMs * (2 ** (attempt - 1));
+      await waitForRetry(delayMs, options.signal);
+    }
   }
+
+  throw new Error("Unreachable transport retry state");
 }
 
 /**
