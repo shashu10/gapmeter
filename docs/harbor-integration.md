@@ -7,8 +7,8 @@ the Bun kernel as a Linux executable and invokes it through a small Python
 ## Pinned baseline
 
 - Harbor: `0.20.0`
-- Dataset: `terminal-bench/terminal-bench-2@1`
-- Resolved dataset digest: `sha256:c6fc2e2382c1dbae99b2d5ecd2f4f4a60c3c01e0d84642d69b4afd92e99d078b`
+- Dataset: `terminal-bench/terminal-bench-2-1`
+- Resolved dataset digest: `sha256:7d7bdc1cbedad549fc1140404bd4dc45e5fd0ea7c4186773687d177ad3a0699a`
 
 Published jobs retain Harbor's generated `lock.json`; this is the authoritative
 record of the task inputs used by a matrix run.
@@ -66,7 +66,7 @@ publish them without review.
 ## Primary references
 
 - [Harbor v0.20.0](https://github.com/harbor-framework/harbor/releases/tag/v0.20.0)
-- [Terminal-Bench 2 run guide](https://www.tbench.ai/docs/run-terminal-bench-2-0)
+- [Terminal-Bench 2.1 announcement](https://www.tbench.ai/news/terminal-bench-2-1)
 - [Harbor task format](https://www.harborframework.com/docs/tasks)
 - [Harbor agent interface](https://www.harborframework.com/docs/agents)
-- [Terminal-Bench 2 dataset](https://hub.harborframework.com/datasets/terminal-bench/terminal-bench-2)
+- [Terminal-Bench 2.1 dataset](https://hub.harborframework.com/datasets/terminal-bench/terminal-bench-2-1)

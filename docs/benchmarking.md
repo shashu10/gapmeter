@@ -1,6 +1,6 @@
-# Terminal-Bench 2 integration and comparison guide
+# Terminal-Bench 2.1 integration and comparison guide
 
-This guide exercises Gapmeter through Harbor on a pinned Terminal-Bench 2 task.
+This guide exercises Gapmeter through Harbor on a pinned Terminal-Bench 2.1 task.
 It covers dataset resolution, container startup, agent installation, live model
 execution, Harbor verification, artifact retention, fast analysis, and offline
 replay.
@@ -13,16 +13,17 @@ because they are inconvenient.
 ## Composition model
 
 Gapmeter does not maintain one Harbor job JSON for every model and budget
-combination. The generic runner composes three versioned inputs:
+combination. The generic runner composes four versioned inputs:
 
 | Dimension | Owns | Current default |
 |---|---|---|
-| Benchmark | Dataset and digest, task, attempts, concurrency, retries, container | [`harbor-regex-log.json`](../evals/terminal-bench-2/harbor-regex-log.json) |
+| Benchmark | Dataset and digest, task, attempts, concurrency, retries, container | [`harbor-schemelike-metacircular-eval.json`](../evals/terminal-bench-2-1/harbor-schemelike-metacircular-eval.json) |
 | Engine | Vendor provenance, API adapter, exact model, endpoint, API-key variable, context/output defaults, pricing | `profiles/<engine>.toml` |
 | Preset | Turn, output-token, USD, and network envelope | `evals/harbor/presets/<preset>.json` |
+| Prompt fragments | Optional benchmark-specific system guidance | `evals/harbor/prompts/<name>.md` |
 
 ```text
-benchmark × engine × preset → resolved-harbor-config.json → Harbor job
+benchmark × engine × preset × prompt fragments → resolved-harbor-config.json → Harbor job
 ```
 
 The static benchmark has an empty `agents` list. At run time, the selected
@@ -32,13 +33,20 @@ engine comparisons auditable: changing `--engine claude-sonnet` to
 `--engine kimi-k3` does not silently change the dataset, task, attempts, or
 resource envelope.
 
+The default Terminal-Bench runner also composes the `terminal-bench` prompt
+fragment. The fragment is staged as data and appended to Gapmeter's base system
+prompt; it never mutates the task instruction or the production default. Use
+`--no-prompt-fragments` for a clean production-prompt control, or repeat
+`--prompt-fragment NAME` to select an ordered stack explicitly. A different
+`--benchmark` gets no fragment by default.
+
 The default benchmark pins:
 
 - Harbor `0.20.0`;
-- dataset `terminal-bench/terminal-bench-2`;
+- dataset `terminal-bench/terminal-bench-2-1`;
 - digest
-  `sha256:c6fc2e2382c1dbae99b2d5ecd2f4f4a60c3c01e0d84642d69b4afd92e99d078b`;
-- task `terminal-bench/regex-log`;
+  `sha256:7d7bdc1cbedad549fc1140404bd4dc45e5fd0ea7c4186773687d177ad3a0699a`;
+- task `terminal-bench/schemelike-metacircular-eval`;
 - one attempt, one concurrent trial, and no retries; and
 - a Docker environment deleted after artifact synchronization.
 
@@ -116,10 +124,10 @@ permission-restricted secret file.
 
 ## Catalog and non-billable preflight
 
-List both selectable dimensions:
+List the selectable engines, envelopes, and prompt fragments:
 
 ```sh
-npx --yes bun run eval:harbor -- --list-engines --list-presets
+npx --yes bun run eval:harbor -- --list-engines --list-presets --list-prompts
 ```
 
 The built-in presets currently resolve as follows:
@@ -128,6 +136,7 @@ The built-in presets currently resolve as follows:
 |---|---:|---:|---:|---|
 | `smoke` | 16 | 4,096 | $0.15 | Disabled |
 | `success` | 128 | Selected profile default | $1,000 | Disabled |
+| `success-responsive` | 128 | 16,384 | $1,000 | Disabled |
 
 Preview the exact Harbor configuration before spending money:
 
@@ -146,7 +155,8 @@ run:
 - one attempt, one concurrent trial, and zero retries;
 - exact provider/model and engine profile ID;
 - maximum turns, per-response output tokens, and USD stop threshold;
-- network policy; and
+- network policy;
+- ordered prompt-fragment names, contents, and SHA-256 digests; and
 - the API-key environment variable name, never its value.
 
 ## Prove the task with Harbor's oracle
@@ -156,20 +166,20 @@ billable Gapmeter run:
 
 ```sh
 harbor run \
-  -d terminal-bench/terminal-bench-2@sha256:c6fc2e2382c1dbae99b2d5ecd2f4f4a60c3c01e0d84642d69b4afd92e99d078b \
+  -d terminal-bench/terminal-bench-2-1@sha256:7d7bdc1cbedad549fc1140404bd4dc45e5fd0ea7c4186773687d177ad3a0699a \
   -a oracle \
-  --include-task-name terminal-bench/regex-log \
+  --include-task-name terminal-bench/schemelike-metacircular-eval \
   -k 1 \
   -n 1 \
   --max-retries 0 \
-  --jobs-dir ./jobs/terminal-bench-2/regex-log-oracle
+  --jobs-dir ./jobs/terminal-bench-2-1/schemelike-metacircular-eval-oracle
 ```
 
 Analyze the result locally:
 
 ```sh
 npx --yes bun run --silent analyze:harbor \
-  ./jobs/terminal-bench-2/regex-log-oracle
+  ./jobs/terminal-bench-2-1/schemelike-metacircular-eval-oracle
 ```
 
 Stop if the oracle's raw reward is not numeric `1`. A failing oracle means the
@@ -178,12 +188,13 @@ dataset, container, or verifier path is not ready for an agent comparison.
 ## Run one reproducible Gapmeter trial
 
 When establishing a working baseline matters more than minimizing cost, run
-Sonnet with the `success` envelope and analyze it immediately:
+Sonnet with the high-cap, bounded-response `success-responsive` envelope and
+analyze it immediately:
 
 ```sh
 npx --yes bun run eval:harbor -- \
   --engine claude-sonnet \
-  --preset success \
+  --preset success-responsive \
   --analyze
 ```
 
@@ -220,6 +231,12 @@ prepaid cap. Gapmeter receives usage only after a provider response, so one
 response can cross the threshold before the run stops. Provider rate limits,
 account limits, and available credit can still stop a run earlier.
 
+`success-responsive` retains the same turn and spend ceilings but caps each
+individual model response at 16,384 output tokens. Prefer it for interactive
+benchmark work: it still allows large implementations while returning control
+to the harness more regularly. The ceiling applies per response, not to the
+whole run.
+
 Do not increase attempts, concurrency, or retries merely because a stochastic
 trial failed. First classify the result and form a specific, benchmark-neutral
 harness hypothesis.
@@ -238,7 +255,7 @@ npx --yes bun run eval:harbor -- \
   --max-tokens profile \
   --max-usd 100 \
   --task terminal-bench/regex-log \
-  --jobs-dir ./jobs/terminal-bench-2/my-fresh-run \
+  --jobs-dir ./jobs/terminal-bench-2-1/my-fresh-run \
   --analyze
 ```
 
@@ -276,7 +293,7 @@ directory, or a `result.json` path:
 
 ```sh
 npx --yes bun run --silent analyze:harbor \
-  ./jobs/terminal-bench-2/NEW-RUN
+  ./jobs/terminal-bench-2-1/NEW-RUN
 ```
 
 The one-screen output includes authoritative reward and exception state,
@@ -289,8 +306,8 @@ Compare two runs without manually diffing traces:
 
 ```sh
 npx --yes bun run --silent analyze:harbor \
-  ./jobs/terminal-bench-2/NEW-RUN \
-  --compare ./jobs/terminal-bench-2/PREVIOUS-RUN
+  ./jobs/terminal-bench-2-1/NEW-RUN \
+  --compare ./jobs/terminal-bench-2-1/PREVIOUS-RUN
 ```
 
 Add `--json` for a machine-readable report. A verifier failure is reported as
@@ -313,7 +330,7 @@ Keep the whole Harbor job directory. It must contain or collect:
 Harbor's viewer exposes the complete job UI:
 
 ```sh
-harbor view ./jobs/terminal-bench-2/NEW-RUN
+harbor view ./jobs/terminal-bench-2-1/NEW-RUN
 ```
 
 `jobs/`, `.env`, `dist/`, and local replay data are ignored because they may
@@ -328,7 +345,7 @@ Extract the trace path from the analyzer, then replay into a fresh directory:
 ```sh
 GAPMETER_TRACE_PATH="$(
   npx --yes bun run --silent analyze:harbor \
-    ./jobs/terminal-bench-2/NEW-RUN \
+    ./jobs/terminal-bench-2-1/NEW-RUN \
     --json | jq -r '.brief.trials[0].evidence.trace'
 )"
 GAPMETER_REPLAY_DIR="/tmp/gapmeter-replay-$(date +%Y%m%d-%H%M%S)"

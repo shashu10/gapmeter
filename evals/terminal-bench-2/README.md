@@ -4,23 +4,33 @@ This is the copy-paste runbook for Gapmeter's pinned, one-task Terminal-Bench 2
 integration test. Run every command from the Gapmeter repository root—the
 directory containing `package.json`.
 
-The generic runner composes three independent inputs:
+The generic runner composes four independent inputs:
 
 | Input | Selects | Default source |
 |---|---|---|
 | Benchmark | Dataset digest, task, attempts, concurrency, retries, and container | [`harbor-regex-log.json`](harbor-regex-log.json) |
 | Engine | Provider, exact model, API-key variable, pricing, and model limits | `profiles/<engine>.toml` |
 | Preset | Turn, output-token, USD, and network limits | `evals/harbor/presets/<preset>.json` |
+| Prompt fragments | Optional benchmark-specific system guidance | `evals/harbor/prompts/<name>.md` |
 
 In short:
 
 ```text
-benchmark × engine × preset → resolved Harbor config → one trial → fast analysis
+benchmark × engine × preset × prompt fragments → resolved Harbor config → one trial → fast analysis
 ```
 
 The benchmark file is deliberately model-free: its `agents` list is empty.
 Choose a model with `--engine` and a resource envelope with `--preset`; do not
 create a copied Harbor config for each model.
+
+For this pinned Terminal-Bench configuration, the runner adds
+[`terminal-bench.md`](../harbor/prompts/terminal-bench.md) by default. This is
+an eval-only system-prompt fragment: it keeps scratch work in `/app`, skips Git
+and irrelevant environment probes, prioritizes the named deliverable, limits
+testing to one focused inline check or at most one reusable test file, omits
+unrequested production scaffolding, and requires a completed rather than
+future-tense final response. It is not part of Gapmeter's default production
+prompt.
 
 For the full evidence, security, and interpretation rules, see the
 [benchmarking guide](../../docs/benchmarking.md). To hand the iterative
@@ -81,7 +91,7 @@ to print-validate it; it does not start a trial or call a provider.
 ## 3. See the available engines and presets
 
 ```sh
-npx --yes bun run eval:harbor -- --list-engines --list-presets
+npx --yes bun run eval:harbor -- --list-engines --list-presets --list-prompts
 ```
 
 The two built-in presets are:
@@ -107,7 +117,9 @@ npx --yes bun run eval:harbor -- \
 ```
 
 `--print-config` is non-billable. It validates the composed configuration but
-does not require the selected provider key to be real.
+does not require the selected provider key to be real. The resolved agent
+configuration records each prompt fragment's name, exact content, and SHA-256
+digest so a run remains reproducible.
 
 ## 4. Prove the pinned task with the oracle
 
@@ -178,6 +190,33 @@ its jobs directory. The file records exactly what ran, contains only the API-key
 environment placeholder, and must never contain the secret value. Do not reuse
 a non-empty jobs directory.
 
+The default command above uses the `terminal-bench` prompt fragment. To run the
+same task with only Gapmeter's general production guidance, remove all eval
+fragments without editing any tracked file:
+
+```sh
+npx --yes bun run eval:harbor -- \
+  --engine claude-sonnet \
+  --preset success \
+  --no-prompt-fragments \
+  --analyze
+```
+
+To compose one or more named fragments explicitly, repeat
+`--prompt-fragment`. Explicit names replace the Terminal-Bench default:
+
+```sh
+npx --yes bun run eval:harbor -- \
+  --engine claude-sonnet \
+  --preset success \
+  --prompt-fragment terminal-bench \
+  --analyze
+```
+
+Selecting a different `--benchmark` file applies no prompt fragments by
+default. Local `gapmeter run` and production integrations also remain
+unchanged unless they explicitly pass `--system-prompt-fragment <path>`.
+
 ## 6. Override one dimension without editing tracked files
 
 The preset should normally remain intact. For a deliberate experiment, the
@@ -201,6 +240,9 @@ npx --yes bun run eval:harbor -- \
 - `--env-file` selects an alternative ignored secret file; it defaults to
   `.env`.
 - `--benchmark` selects a different static, model-free benchmark file.
+- `--prompt-fragment NAME` composes a tracked eval prompt fragment; repeat it
+  for an ordered stack.
+- `--no-prompt-fragments` removes all benchmark-specific prompt guidance.
 - `--print-config` resolves and validates without starting a trial.
 
 Record overrides when comparing results. A benchmark, engine, or preset change
@@ -220,7 +262,9 @@ npx --yes bun run --silent analyze:harbor \
 The brief reports the authoritative Harbor reward and exception, verifier
 failure excerpt, Gapmeter termination and cost, workspace changes,
 orchestration phases, no-progress streaks, terminal tool errors, and context
-compression. It is local and makes no provider calls.
+compression. New v4 traces also report turns where print-only validation
+evidence or an explicitly unfinished completion response was rejected. It is
+local and makes no provider calls.
 
 Add `--json` for scripts:
 
