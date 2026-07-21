@@ -29,6 +29,7 @@ describe("TOML engine registry", () => {
       "claude-sonnet",
       "deepseek",
       "glm-5.2",
+      "grok-4.5",
       "kimi-k2.7",
       "kimi-k3",
     ]));
@@ -68,6 +69,22 @@ describe("TOML engine registry", () => {
       dialect: { maxTokensParam: "max_completion_tokens" },
     });
     expect(registry.getProfile("kimi-k2.7").model).toBe("kimi-k2.7-code");
+    expect(registry.getProfile("grok-4.5")).toMatchObject({
+      provider: "xai",
+      model: "grok-4.5",
+      apiKeyEnv: "XAI_API_KEY",
+      effectiveContextTokens: 200000,
+      defaults: { reasoningEffort: "high" },
+      dialect: {
+        supportsTemperature: false,
+        additiveReasoningTokens: true,
+      },
+      pricing: {
+        inputPerMtok: 2,
+        outputPerMtok: 6,
+        cacheReadPerMtok: 0.3,
+      },
+    });
   });
 
   test("adding a compatible model is TOML-only", async () => {

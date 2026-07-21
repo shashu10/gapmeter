@@ -74,6 +74,7 @@ export interface OpenAIEngineOptions {
   maxTokensParam?: "max_tokens" | "max_completion_tokens";
   supportsTemperature?: boolean;
   systemAsUserMessage?: boolean;
+  additiveReasoningTokens?: boolean;
   fetch?: FetchLike;
 }
 
@@ -189,6 +190,7 @@ export class OpenAIChatCompletionsEngine implements Engine {
   readonly #maxTokensParam: "max_tokens" | "max_completion_tokens";
   readonly #supportsTemperature: boolean;
   readonly #systemAsUserMessage: boolean;
+  readonly #additiveReasoningTokens: boolean;
   readonly #fetch: FetchLike;
 
   constructor(options: OpenAIEngineOptions) {
@@ -207,6 +209,7 @@ export class OpenAIChatCompletionsEngine implements Engine {
     this.#maxTokensParam = options.maxTokensParam ?? "max_tokens";
     this.#supportsTemperature = options.supportsTemperature ?? true;
     this.#systemAsUserMessage = options.systemAsUserMessage ?? false;
+    this.#additiveReasoningTokens = options.additiveReasoningTokens ?? false;
     this.#fetch = options.fetch ?? globalThis.fetch;
 
     if (this.#auth !== "none" && !this.#apiKey) {
@@ -330,6 +333,7 @@ export class OpenAIChatCompletionsEngine implements Engine {
       : { openai: opaqueAssistantFields as JsonObject };
 
     const reportedInputTokens = parsed.data.usage.prompt_tokens;
+    const reasoningTokens = parsed.data.usage.completion_tokens_details?.reasoning_tokens;
     const cacheReadTokens = parsed.data.usage.prompt_tokens_details?.cached_tokens === undefined
       ? undefined
       : Math.min(reportedInputTokens, parsed.data.usage.prompt_tokens_details.cached_tokens);
@@ -342,14 +346,12 @@ export class OpenAIChatCompletionsEngine implements Engine {
       usage: {
         // OpenAI-compatible APIs report cached tokens as a subset of prompt_tokens.
         inputTokens: reportedInputTokens - (cacheReadTokens ?? 0),
-        outputTokens: parsed.data.usage.completion_tokens,
+        outputTokens: parsed.data.usage.completion_tokens
+          + (this.#additiveReasoningTokens ? reasoningTokens ?? 0 : 0),
         ...(cacheReadTokens === undefined ? {} : { cacheReadTokens }),
-        ...(parsed.data.usage.completion_tokens_details?.reasoning_tokens === undefined
+        ...(reasoningTokens === undefined
           ? {}
-          : {
-              reasoningTokens:
-                parsed.data.usage.completion_tokens_details.reasoning_tokens,
-            }),
+          : { reasoningTokens }),
       },
       stopReason: normalizeStopReason(choice.finish_reason),
       raw,

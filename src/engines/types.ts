@@ -129,6 +129,8 @@ export interface EngineDialect {
   maxTokensParam?: "max_tokens" | "max_completion_tokens";
   supportsTemperature?: boolean;
   systemAsUserMessage?: boolean;
+  /** Provider reports reasoning tokens outside its completion-token total. */
+  additiveReasoningTokens?: boolean;
   [key: string]: string | number | boolean | undefined;
 }
 

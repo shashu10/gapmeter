@@ -231,6 +231,40 @@ describe("OpenAI Chat Completions adapter", () => {
     expect(response.stopReason).toBe("max_tokens");
   });
 
+  test("adds separately reported reasoning tokens for providers that bill them outside completion", async () => {
+    const engine = new OpenAIChatCompletionsEngine({
+      id: "additive-reasoning-openai",
+      model: "reasoning-model",
+      baseUrl: "https://reasoning.test/v1",
+      apiKey: "secret",
+      additiveReasoningTokens: true,
+      fetch: async () => Response.json({
+        choices: [{
+          finish_reason: "stop",
+          message: { role: "assistant", content: "303" },
+        }],
+        usage: {
+          prompt_tokens: 32,
+          completion_tokens: 9,
+          completion_tokens_details: { reasoning_tokens: 94 },
+        },
+      }),
+    });
+
+    const response = await engine.chat({
+      system: "",
+      messages: [{ role: "user", content: "What is 101*3?" }],
+      tools: [],
+      params: {},
+    });
+
+    expect(response.usage).toEqual({
+      inputTokens: 32,
+      outputTokens: 103,
+      reasoningTokens: 94,
+    });
+  });
+
   test("round-trips Kimi reasoning_content through the assistant continuation", async () => {
     const requestBodies: Record<string, unknown>[] = [];
     let call = 0;

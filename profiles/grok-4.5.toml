@@ -1,0 +1,32 @@
+id = "grok-4.5"
+label = "Grok 4.5"
+provider = "xai"
+adapter = "openai"
+model = "grok-4.5"
+base_url = "https://api.x.ai/v1"
+endpoint = "/chat/completions"
+api_key_env = "XAI_API_KEY"
+auth = "bearer"
+# xAI doubles every token rate once a prompt reaches 200k tokens. Keep this
+# flat-price profile below that boundary until Gapmeter supports tiered rates.
+effective_context_tokens = 200000
+chars_per_token = 3.6
+default_max_tokens = 32768
+
+[defaults]
+reasoning_effort = "high"
+
+[dialect]
+strict_tool_schemas = false
+supports_temperature = false
+# xAI Chat Completions reports reasoning_tokens separately from
+# completion_tokens, and both are billed at the output-token rate.
+additive_reasoning_tokens = true
+
+[pricing]
+input_per_mtok = 2.0
+output_per_mtok = 6.0
+cache_read_per_mtok = 0.30
+source_url = "https://docs.x.ai/developers/pricing"
+retrieved_at = "2026-07-21"
+valid_until = "2026-08-31"

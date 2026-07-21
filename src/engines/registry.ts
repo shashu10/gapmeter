@@ -114,6 +114,7 @@ function normalizeDialect(raw: RawEngineProfile["dialect"]): EngineDialect {
       && key !== "max_tokens_param"
       && key !== "supports_temperature"
       && key !== "system_as_user_message"
+      && key !== "additive_reasoning_tokens"
     ) {
       dialect[key] = value;
     }
@@ -141,6 +142,10 @@ function normalizeDialect(raw: RawEngineProfile["dialect"]): EngineDialect {
   const systemAsUserMessage = raw.system_as_user_message;
   if (typeof systemAsUserMessage === "boolean") {
     dialect.systemAsUserMessage = systemAsUserMessage;
+  }
+  const additiveReasoningTokens = raw.additive_reasoning_tokens;
+  if (typeof additiveReasoningTokens === "boolean") {
+    dialect.additiveReasoningTokens = additiveReasoningTokens;
   }
   return dialect;
 }
@@ -321,6 +326,7 @@ export function createEngineFromProfile(
     maxTokensParam: profile.dialect.maxTokensParam,
     supportsTemperature: profile.dialect.supportsTemperature,
     systemAsUserMessage: profile.dialect.systemAsUserMessage,
+    additiveReasoningTokens: profile.dialect.additiveReasoningTokens,
   });
 }
 
