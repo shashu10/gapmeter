@@ -379,6 +379,52 @@ describe("Anthropic Messages adapter", () => {
     expect(requestBodies[1]?.stream).toBe(false);
   });
 
+  test("sanitizes empty provider continuation blocks for a bounded retry", async () => {
+    let requestBody: Record<string, unknown> = {};
+    const engine = new AnthropicMessagesEngine({
+      id: "anthropic-empty-retry",
+      model: "thinking-model",
+      baseUrl: "https://anthropic.test",
+      apiKey: "secret",
+      stream: false,
+      fetch: async (_url, init) => {
+        requestBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        return Response.json({
+          content: [{ type: "text", text: "Recovered" }],
+          stop_reason: "end_turn",
+          usage: { input_tokens: 5, output_tokens: 1 },
+        });
+      },
+    });
+
+    await engine.chat({
+      system: "Finish.",
+      messages: [
+        { role: "user", content: "Complete the task." },
+        {
+          role: "assistant",
+          content: [{ type: "text", text: "" }],
+          providerData: {
+            anthropic: {
+              content: [
+                { type: "thinking", thinking: "", signature: "signed-empty" },
+                { type: "text", text: "" },
+              ],
+            },
+          },
+        },
+        { role: "user", content: "Return a non-empty summary." },
+      ],
+      tools: [],
+      params: {},
+    });
+
+    const messages = requestBody.messages as Array<Record<string, unknown>>;
+    expect(messages[1]?.content).toEqual([
+      { type: "text", text: "[The previous assistant response contained no text.]" },
+    ]);
+  });
+
   test("streams and accumulates signed thinking, text, tool input, and usage", async () => {
     const requestBodies: Record<string, unknown>[] = [];
     let call = 0;

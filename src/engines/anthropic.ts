@@ -140,7 +140,17 @@ function anthropicContent(engineId: string, message: Msg): string | unknown[] {
         "Anthropic assistant continuation content must be a JSON array",
       );
     }
-    return parsed.data;
+    const nonEmpty = parsed.data.filter((block) => {
+      if (typeof block !== "object" || block === null || Array.isArray(block)) return true;
+      if (block.type === "text") return typeof block.text !== "string" || block.text.length > 0;
+      if (block.type === "thinking") {
+        return typeof block.thinking !== "string" || block.thinking.length > 0;
+      }
+      return true;
+    });
+    return nonEmpty.length > 0
+      ? nonEmpty
+      : [{ type: "text", text: "[The previous assistant response contained no text.]" }];
   }
 
   if (typeof message.content === "string") return message.content;
