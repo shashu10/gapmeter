@@ -292,6 +292,10 @@ export async function validateBashCommand(command: string, jail: WorkspaceJail, 
 
   for (const word of words) {
     for (const value of possiblePathValues(word)) {
+      // `/dev/null` is a non-persistent byte sink, not an external file target.
+      // Allowing this exact device keeps ordinary stderr suppression usable
+      // without weakening the workspace rule for any other absolute path.
+      if (value === "/dev/null") continue;
       if (value === "~" || value.startsWith("~/") || /^~[^/]*\//.test(value)) {
         throw denied(`Home-directory expansion is outside the workspace jail: ${value}`, "BASH_PATH_DENIED", "Use a workspace-relative path.");
       }
@@ -304,7 +308,15 @@ export async function validateBashCommand(command: string, jail: WorkspaceJail, 
 
       // Existing relative arguments are checked for symlink components. A
       // missing value may be plain text or a file that the command will create.
-      if (!value.includes("$") && !value.includes("*") && !value.includes("?") && !value.startsWith("/")) {
+      if (
+        !value.includes("$")
+        && !value.includes("*")
+        && !value.includes("?")
+        && !value.startsWith("/")
+        // A leading backslash in a Linux shell argument is commonly quoted
+        // regex data (for example `\\(- [0-9]`), not a Windows rooted path.
+        && !value.startsWith("\\")
+      ) {
         try {
           await jail.resolveExisting(value);
         } catch (error) {

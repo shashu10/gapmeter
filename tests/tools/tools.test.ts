@@ -150,6 +150,13 @@ describe("bash containment-lite", () => {
     const result = await executeBash(BashInputSchema.parse({ command: "printf '%s' \"$PWD\"", env: { LANG: "C" } }), { workspace });
     expect(result.output).toContain(workspace);
     expect(result.metadata?.exitCode).toBe(0);
+
+    const discarded = await executeBash(
+      BashInputSchema.parse({ command: "printf hidden >/dev/null; printf visible" }),
+      { workspace },
+    );
+    expect(discarded.output).toContain("visible");
+    expect(discarded.output).not.toContain("hidden");
   });
 
   test("denies privilege, destructive, network, parent, absolute, and symlink paths", async () => {
@@ -190,6 +197,15 @@ describe("bash containment-lite", () => {
       "BASH_DENIED_NETWORK",
       "permission",
     );
+  });
+
+  test("treats quoted leading-backslash grep patterns as regex data", async () => {
+    await writeFile(join(workspace, "sample.scm"), "(- 4 1)\n", "utf8");
+    const result = await executeBash(
+      BashInputSchema.parse({ command: "grep -nE '\\(- [0-9]' sample.scm" }),
+      { workspace },
+    );
+    expect(result.output).toContain("(- 4 1)");
   });
 
   test("tail-truncates combined output to 64 KiB", async () => {
