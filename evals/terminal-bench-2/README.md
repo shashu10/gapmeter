@@ -64,12 +64,14 @@ intend to run. You only need the key used by the selected engine. For example:
 
 ```dotenv
 ANTHROPIC_API_KEY=your-real-key
+XAI_API_KEY=your-real-key
 MOONSHOT_API_KEY=your-real-key
 ```
 
 The checked-in example also has safe placeholders for `ZAI_API_KEY` and
-`DEEPSEEK_API_KEY`. Never put a real key in an engine profile, benchmark,
-preset, task prompt, trace, resolved config, or commit.
+`DEEPSEEK_API_KEY`. You only need to fill the provider key selected by
+`--engine`. Never put a real key in an engine profile, benchmark, preset, task
+prompt, trace, resolved config, or commit.
 
 ## 2. Build and verify Gapmeter
 

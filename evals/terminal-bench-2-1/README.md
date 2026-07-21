@@ -36,6 +36,38 @@ it without changing the benchmark with `--no-prompt-fragments`.
 limiting each model response to 16,384 output tokens. Change only `--engine` to
 compare another configured model under the same task and run envelope.
 
+## Run with Grok 4.5
+
+Create an API key in the xAI console, add it only to the ignored `.env` file,
+and keep the static task and run envelope unchanged:
+
+```dotenv
+XAI_API_KEY=your-real-key
+```
+
+```sh
+npx --yes bun run eval:harbor -- \
+  --engine grok-4.5 \
+  --preset success-responsive \
+  --analyze
+```
+
+The `grok-4.5` profile uses xAI's Chat Completions compatibility endpoint,
+high reasoning effort, and paid list prices of $2/M input, $0.30/M cached
+input, and $6/M output. Gapmeter counts xAI's separately reported reasoning
+tokens as billable output. Although Grok supports a 500k context window, this
+profile deliberately caps assembled context below 200k: xAI doubles all token
+rates at that threshold, and Gapmeter's current profile pricing is flat.
+
+Verify composition without contacting xAI:
+
+```sh
+npx --yes bun run eval:harbor -- \
+  --engine grok-4.5 \
+  --preset success-responsive \
+  --print-config
+```
+
 Use a different task from the same pinned 2.1 dataset without editing tracked
 configuration:
 

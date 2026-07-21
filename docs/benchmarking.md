@@ -108,6 +108,7 @@ git check-ignore .env
 The example contains placeholders for:
 
 - `ANTHROPIC_API_KEY` for `claude-haiku` and `claude-sonnet`;
+- `XAI_API_KEY` for `grok-4.5`;
 - `MOONSHOT_API_KEY` for `kimi-k2.7` and `kimi-k3`;
 - `ZAI_API_KEY` for `glm-5.2`; and
 - `DEEPSEEK_API_KEY` for `deepseek`.
