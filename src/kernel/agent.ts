@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 import type {
   ChatResponse,
   Engine,
@@ -19,6 +20,17 @@ import {
 } from "../tools/types.ts";
 import { createToolIntentKey, ToolIntentLedger } from "../policies/tool.ts";
 import {
+  COMMENT_AWARE_V12_STRATEGY,
+  COMMAND_VALIDATION_V7_STRATEGY,
+  MATERIAL_DELIVERABLE_V10_STRATEGY,
+  PATH_CONSTRAINED_V8_STRATEGY,
+  PERIODIC_MATERIAL_V11_STRATEGY,
+  POST_DRAFT_REWRITE_V9_STRATEGY,
+  REQUESTED_DELIVERABLE_V5_STRATEGY,
+  TREE_VERIFIED_V13_STRATEGY,
+  VERIFIED_COMPLETION_V6_STRATEGY,
+  VALIDATION_EVIDENCE_V4_STRATEGY,
+  VALIDATION_RECOVERY_V3_STRATEGY,
   WORKSPACE_PROGRESS_STRATEGY,
   WorkspaceProgressOrchestrationPolicy,
   type WorkspaceProgressConfig,
@@ -69,6 +81,9 @@ const RUN_COST_LIMIT_STOP_REASON = "budget_exceeded";
 export const WORKSPACE_PROGRESS_REQUIRED_STOP_REASON = "workspace_progress_required";
 export const WORKSPACE_PROGRESS_REQUIRED_FEEDBACK =
   "Harness rejected completion because no persistent workspace change exists. Create or update the requested deliverable in the workspace before finishing.";
+export const AFFIRMATIVE_VALIDATION_REQUIRED_STOP_REASON = "affirmative_validation_required";
+export const AFFIRMATIVE_VALIDATION_REQUIRED_FEEDBACK =
+  "Harness rejected completion because the requested deliverable has not passed a fail-loud validation since its latest change. Continue implementing if needed, then run one focused command against the task's exact interface that exits nonzero on any mismatch before finishing.";
 export const RESPONSE_ONLY_TOOL_CALL_STOP_REASON = "response_only_tool_call";
 export const RESPONSE_ONLY_TOOL_CALL_REASON =
   "Model returned or signaled a tool call during the reserved response-only turn; no tools were executed";
@@ -84,6 +99,9 @@ export const EMPTY_COMPLETION_RETRY_FEEDBACK =
 export const TRUNCATED_VALIDATION_RESPONSE_STOP_REASON = "truncated_validation_response";
 export const TRUNCATED_VALIDATION_RESPONSE_FEEDBACK =
   "Harness preserved the validation allowance because the response ended at max_tokens before producing a complete tool call. Retry with one compact, schema-valid tool call and no exploratory preamble.";
+export const UNRESOLVED_COMPLETION_RESPONSE_STOP_REASON = "unresolved_completion_response";
+export const UNRESOLVED_COMPLETION_RESPONSE_FEEDBACK =
+  "Harness rejected completion because the response explicitly identified unfinished work. Tools will be re-enabled for one bounded correction turn. Correct the requested deliverable before validating and finishing; do not merely restate the remaining work.";
 
 /** Internal replay-safe marker for an engine request that ended by cancellation. */
 export class AgentAbortError extends Error {
@@ -112,6 +130,9 @@ interface InitialAgentState {
     workspaceDiffersFromBaseline: boolean;
     consecutiveNoProgressTurns: number;
     consecutiveValidationFailureTurns: number;
+    requiredDeliverablesSatisfied: boolean;
+    satisfiedDeliverablePaths: string[];
+    affirmativeValidationCompleted: boolean;
     emptyCompletionRetriesUsed: number;
     finalizationInterventions: number;
   };
@@ -129,6 +150,10 @@ type TurnProgress = Pick<
   | "workspaceDiffersFromBaseline"
   | "consecutiveNoProgressTurns"
   | "consecutiveValidationFailureTurns"
+  | "requiredDeliverablesSatisfied"
+  | "satisfiedDeliverablePaths"
+  | "affirmativeValidationCompleted"
+  | "validationEvidenceRejected"
   | "emptyCompletionRetriesUsed"
   | "finalizationInterventions"
 >;
@@ -177,6 +202,47 @@ function engineToolSchemas(tools: readonly ToolDefinition[]): ToolSchema[] {
   }));
 }
 
+function constrainDirectWritePathSchemas(
+  schemas: readonly ToolSchema[],
+  definitions: ReadonlyMap<string, ToolDefinition>,
+  paths: readonly string[],
+  requireMaterialContent = false,
+): ToolSchema[] {
+  const choices = [...new Set(paths.flatMap((path) => [path, `/app/${path}`]))];
+  return schemas.map((schema) => {
+    if (definitions.get(schema.name)?.progressRole !== "direct_workspace_write") return schema;
+    const properties = schema.inputSchema.properties;
+    if (typeof properties !== "object" || properties === null || Array.isArray(properties)) return schema;
+    return {
+      ...schema,
+      inputSchema: {
+        ...schema.inputSchema,
+        properties: {
+          ...properties,
+          path: {
+            type: "string",
+            enum: choices,
+            description: "Write the explicitly requested deliverable at one of these exact paths.",
+          },
+          ...(requireMaterialContent && schema.name === "write_file"
+            ? {
+                content: {
+                  ...(typeof properties.content === "object"
+                    && properties.content !== null
+                    && !Array.isArray(properties.content)
+                    ? properties.content
+                    : { type: "string" }),
+                  description:
+                    "Complete, substantive UTF-8 deliverable contents. Placeholder-, TODO-, WIP-, stub-, scratch-, or comment-only content does not count as progress and may be rejected before replacing the existing deliverable.",
+                },
+              }
+            : {}),
+        },
+      },
+    };
+  });
+}
+
 async function responsePayload(session: RunSession, response: ChatResponse): Promise<EventPayload<"model.response">> {
   const payload: EventPayload<"model.response"> = {
     stopReason: response.stopReason,
@@ -211,6 +277,220 @@ function nonEmptyResponseText(response: ChatResponse): string | undefined {
     return text.trim() ? text : undefined;
   }
   return undefined;
+}
+
+const UNRESOLVED_COMPLETION_PATTERNS = [
+  /\b(?:i|we)\s+(?:still\s+)?(?:need|have)\s+to\b/i,
+  /\b(?:let me|i(?:'ll|\s+will)|we(?:'ll|\s+will))\s+(?:now\s+)?(?:fix|change|update|run|test|check|verify|investigate|continue|implement|complete)\b/i,
+  /\b(?:not|isn't|aren't|wasn't|weren't|doesn't|don't)\s+(?:yet\s+)?(?:complete|completed|finished|done|working|passing)\b/i,
+  /\b(?:still|remains?|remaining)\s+(?:broken|failing|incorrect|unfinished|unresolved|to\s+be\s+(?:done|fixed|implemented))\b/i,
+] as const;
+
+function responseIdentifiesUnfinishedWork(text: string): boolean {
+  return UNRESOLVED_COMPLETION_PATTERNS.some((pattern) => pattern.test(text));
+}
+
+const INCOMPLETE_COMPLETION_PATTERNS = [
+  /\b(?:let me|i(?:'ll|\s+will)|we(?:'ll|\s+will))\s+(?:now\s+)?(?:look|read|inspect|examine|review|understand|start|try|work|explore|analy[sz]e)\b/i,
+  /\b(?:next|now),?\s+(?:i|we)\s+(?:will|need\s+to|should)\b/i,
+] as const;
+
+function responseIsIncomplete(text: string): boolean {
+  return responseIdentifiesUnfinishedWork(text)
+    || INCOMPLETE_COMPLETION_PATTERNS.some((pattern) => pattern.test(text));
+}
+
+interface RequestedDeliverable {
+  displayPath: string;
+  absolutePath: string;
+}
+
+function pathIsWithin(parent: string, candidate: string): boolean {
+  const path = relative(parent, candidate);
+  return path === "" || (!path.startsWith(`..${sep}`) && path !== ".." && !isAbsolute(path));
+}
+
+function extractRequestedDeliverables(instruction: string, workspace: string): RequestedDeliverable[] {
+  const patterns = [
+    /\b(?:write|create|produce|generate|modify|update|implement|fix)\s+(?:an?\s+|the\s+)?(?:new\s+)?(?:file|directory|folder)\s+(?:(?:called|named|at)\s+)?[`'"]?([/A-Za-z0-9_.-]+)[`'"]?/gi,
+    /\b(?:save|write|create|produce|generate)\b[^.\n]{0,100}?\b(?:to|in|at)\s+[`'"]?((?:\/app\/|\.\/)?[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*)[`'"]?/gi,
+  ] as const;
+  const root = resolve(workspace);
+  const deliverables = new Map<string, RequestedDeliverable>();
+  for (const pattern of patterns) {
+    for (const match of instruction.matchAll(pattern)) {
+      const raw = match[1]?.replace(/[),.;:]+$/u, "");
+      if (!raw || raw === "." || raw === "..") continue;
+      let absolutePath: string;
+      if (raw === "/app") {
+        absolutePath = root;
+      } else if (raw.startsWith("/app/")) {
+        absolutePath = resolve(root, raw.slice("/app/".length));
+      } else if (isAbsolute(raw)) {
+        absolutePath = resolve(raw);
+      } else {
+        absolutePath = resolve(root, raw.replace(/^\.\//u, ""));
+      }
+      if (!pathIsWithin(root, absolutePath) || absolutePath === root) continue;
+      const displayPath = relative(root, absolutePath).split(sep).join("/");
+      deliverables.set(absolutePath, { displayPath, absolutePath });
+    }
+  }
+  return [...deliverables.values()];
+}
+
+function requestedDeliverablesTouchedByCall(
+  call: { name: string; argsJson: string },
+  deliverables: readonly RequestedDeliverable[],
+  workspace: string,
+): RequestedDeliverable[] {
+  try {
+    const value = JSON.parse(call.argsJson) as unknown;
+    if (typeof value !== "object" || value === null) return [];
+    if ("path" in value) {
+      const rawPath = (value as { path?: unknown }).path;
+      if (typeof rawPath !== "string") return [];
+      const absolutePath = rawPath.startsWith("/app/")
+        ? resolve(workspace, rawPath.slice("/app/".length))
+        : resolve(workspace, rawPath);
+      return deliverables.filter((deliverable) => deliverable.absolutePath === absolutePath);
+    }
+    if (call.name !== "bash" || !("command" in value)) return [];
+    const command = (value as { command?: unknown }).command;
+    if (typeof command !== "string") return [];
+    return deliverables.filter((deliverable) => bashCommandWritesDeliverable(command, deliverable));
+  } catch {
+    return [];
+  }
+}
+
+function directWriteContainsMaterialContent(
+  call: { name: string; argsJson: string },
+  commentAwarePlaceholderDetection: boolean,
+  rejectAllCommentOnlyContent = false,
+): boolean {
+  if (call.name === "bash") return true;
+  try {
+    const value = JSON.parse(call.argsJson) as unknown;
+    if (typeof value !== "object" || value === null) return false;
+    const candidate = call.name === "write_file"
+      ? (value as { content?: unknown }).content
+      : call.name === "edit_file"
+        ? (value as { new_text?: unknown }).new_text
+        : undefined;
+    if (typeof candidate !== "string") return true;
+    const normalized = candidate
+      .trim()
+      .replace(/^(?:[#;]|\/\/|\/\*+|\*+)\s*/gmu, "")
+      .replace(/\*\/$/u, "")
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/gu, " ")
+      .trim();
+    if (normalized.length === 0) return false;
+    const nonblankLines = candidate.split(/\r?\n/u).map((line) => line.trim()).filter(Boolean);
+    const commentOnly = nonblankLines.length > 0
+      && nonblankLines.every((line) => /^(?:[#;]|\/\/|\/\*|\*|\*\/)/u.test(line));
+    const containsPlaceholderMarker = /\b(?:placeholder\d*|todo|wip|stub|not implemented|coming soon)\b/u.test(
+      normalized,
+    );
+    if (rejectAllCommentOnlyContent && commentOnly) return false;
+    if (commentAwarePlaceholderDetection && commentOnly && containsPlaceholderMarker) return false;
+    return !/^(?:placeholder\d*|todo|wip|stub)\b/u.test(normalized)
+      && !/^(?:not implemented|coming soon)\b/u.test(normalized);
+  } catch {
+    return true;
+  }
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/gu, "\\$&");
+}
+
+function bashCommandWritesDeliverable(command: string, deliverable: RequestedDeliverable): boolean {
+  const pathCandidates = [
+    deliverable.absolutePath,
+    `/app/${deliverable.displayPath}`,
+    deliverable.displayPath,
+  ];
+  return pathCandidates.some((path) => {
+    const literal = escapeRegExp(path);
+    const quotedPath = `["']?${literal}["']?`;
+    return new RegExp(`(?:>>|>)\\s*${quotedPath}(?:\\s|$)`, "u").test(command)
+      || new RegExp(`\\btee(?:\\s+-a)?\\s+${quotedPath}(?:\\s|$)`, "u").test(command)
+      || new RegExp(`\\b(?:touch|truncate)\\b[^\\n;&|]*${quotedPath}(?:\\s|$)`, "u").test(command)
+      || new RegExp(`\\b(?:cp|mv|install)\\b[^\\n;&|]*\\s${quotedPath}(?:\\s|$)`, "u").test(command)
+      || new RegExp(
+        `(?:Path|open)\\s*\\(\\s*["']${literal}["'][^\\n]*?(?:write_(?:text|bytes)|["'](?:w|a|x)[+b]?["'])`,
+        "u",
+      ).test(command);
+  });
+}
+
+function bashCommand(argsJson: string): string | undefined {
+  try {
+    const value = JSON.parse(argsJson) as unknown;
+    if (typeof value !== "object" || value === null || !("command" in value)) return undefined;
+    const command = (value as { command?: unknown }).command;
+    return typeof command === "string" ? command : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function outputShowsValidationFailure(output: string): boolean {
+  return /(?:^|\n)\s*(?:✗|FAIL(?:ED|URE)?\b|AssertionError\b|Traceback\b)/i.test(output)
+    || /\bExpected\s*:[\s\S]{0,500}\bGot\s*:/i.test(output)
+    || /\bExpected\b[^\n]{0,300}\bbut\s+got\b/i.test(output);
+}
+
+function commandLooksLikeValidation(command: string): boolean {
+  return /\b(?:assert|expected|test_cases?|test_lines?|matches|findall|pytest|unittest)\b/i.test(command)
+    || /\b(?:bun|npm|pnpm|yarn|go|cargo|mvn|gradle|ctest)\s+test\b/i.test(command);
+}
+
+function commandEnforcesValidationFailure(command: string): boolean {
+  return /\bassert\b|\braise\b|\bsys\.exit\s*\(|\bexit\s+[1-9][0-9]*\b|\|\|\s*(?:exit\b|false\b)/i.test(command)
+    || /\b(?:pytest|unittest|ctest)\b|\b(?:bun|npm|pnpm|yarn|go|cargo|mvn|gradle)\s+test\b/i.test(command)
+    || /\bpython(?:3)?\b[^\n]*(?:test|check|validat)[^\s]*\.py\b/i.test(command)
+    || /\b(?:cmp|diff)\b|\bgrep\s+[^\n]*-[^\n]*q\b/i.test(command)
+    || /(?:^|[;&|]\s*)(?:test\s+|\[\[?\s)/m.test(command);
+}
+
+function acceptsAffirmativeValidationEvidence(
+  call: { name: string; argsJson: string },
+  output: string,
+): boolean {
+  if (call.name !== "bash" || outputShowsValidationFailure(output)) return false;
+  const command = bashCommand(call.argsJson);
+  return command !== undefined && commandEnforcesValidationFailure(command);
+}
+
+function commandEnforcesValidationFailureAtCommandPosition(command: string): boolean {
+  return /\bassert\b|\braise\b|\bsys\.exit\s*\(|\bexit\s+[1-9][0-9]*\b|\|\|\s*(?:exit\b|false\b)/i.test(command)
+    || /\b(?:pytest|unittest|ctest)\b|\b(?:bun|npm|pnpm|yarn|go|cargo|mvn|gradle)\s+test\b/i.test(command)
+    || /\bpython(?:3)?\b[^\n]*(?:test|check|validat)[^\s]*\.py\b/i.test(command)
+    || /(?:^|[\n;&|]\s*)(?:cmp|diff)\s+[^\n;&|]+/im.test(command)
+    || /(?:^|[\n;&|]\s*)grep\s+[^\n;&|]*-[^\n;&|]*q\b/im.test(command)
+    || /(?:^|[;&|]\s*)(?:test\s+|\[\[?\s)/m.test(command);
+}
+
+function acceptsCommandPositionValidationEvidence(
+  call: { name: string; argsJson: string },
+  output: string,
+): boolean {
+  if (call.name !== "bash" || outputShowsValidationFailure(output)) return false;
+  const command = bashCommand(call.argsJson);
+  return command !== undefined && commandEnforcesValidationFailureAtCommandPosition(command);
+}
+
+function rejectsValidationEvidence(call: { name: string; argsJson: string }, output: string): boolean {
+  if (call.name !== "bash") return false;
+  if (outputShowsValidationFailure(output)) return true;
+  const command = bashCommand(call.argsJson);
+  return command !== undefined
+    && commandLooksLikeValidation(command)
+    && !commandEnforcesValidationFailure(command);
 }
 
 async function storedText(session: RunSession, content: StoredContent | undefined): Promise<string | undefined> {
@@ -291,6 +571,9 @@ async function reconstructAgentState(
   let workspaceDiffersFromBaseline = false;
   let consecutiveNoProgressTurns = 0;
   let consecutiveValidationFailureTurns = 0;
+  let requiredDeliverablesSatisfied = false;
+  let satisfiedDeliverablePaths: string[] = [];
+  let affirmativeValidationCompleted = false;
   let emptyCompletionRetriesUsed = 0;
   let finalizationInterventions = 0;
 
@@ -378,6 +661,12 @@ async function reconstructAgentState(
         consecutiveNoProgressTurns = payload.consecutiveNoProgressTurns ?? consecutiveNoProgressTurns;
         consecutiveValidationFailureTurns = payload.consecutiveValidationFailureTurns
           ?? consecutiveValidationFailureTurns;
+        requiredDeliverablesSatisfied = payload.requiredDeliverablesSatisfied
+          ?? requiredDeliverablesSatisfied;
+        satisfiedDeliverablePaths = payload.satisfiedDeliverablePaths
+          ?? satisfiedDeliverablePaths;
+        affirmativeValidationCompleted = payload.affirmativeValidationCompleted
+          ?? affirmativeValidationCompleted;
         emptyCompletionRetriesUsed = payload.emptyCompletionRetriesUsed
           ?? emptyCompletionRetriesUsed;
         finalizationInterventions = payload.finalizationInterventions ?? finalizationInterventions;
@@ -400,11 +689,17 @@ async function reconstructAgentState(
         } else if (payload.stopReason === WORKSPACE_PROGRESS_REQUIRED_STOP_REASON) {
           messages.push({ role: "user", content: WORKSPACE_PROGRESS_REQUIRED_FEEDBACK });
           terminal = undefined;
+        } else if (payload.stopReason === AFFIRMATIVE_VALIDATION_REQUIRED_STOP_REASON) {
+          messages.push({ role: "user", content: AFFIRMATIVE_VALIDATION_REQUIRED_FEEDBACK });
+          terminal = undefined;
         } else if (payload.stopReason === FINAL_RESPONSE_RESERVED_STOP_REASON) {
           messages.push({ role: "user", content: FINAL_RESPONSE_RESERVED_FEEDBACK });
           terminal = undefined;
         } else if (payload.stopReason === TRUNCATED_VALIDATION_RESPONSE_STOP_REASON) {
           messages.push({ role: "user", content: TRUNCATED_VALIDATION_RESPONSE_FEEDBACK });
+          terminal = undefined;
+        } else if (payload.stopReason === UNRESOLVED_COMPLETION_RESPONSE_STOP_REASON) {
+          messages.push({ role: "user", content: UNRESOLVED_COMPLETION_RESPONSE_FEEDBACK });
           terminal = undefined;
         } else if (payload.stopReason === EMPTY_COMPLETION_RETRY_STOP_REASON) {
           messages.push({ role: "user", content: EMPTY_COMPLETION_RETRY_FEEDBACK });
@@ -442,6 +737,9 @@ async function reconstructAgentState(
       workspaceDiffersFromBaseline,
       consecutiveNoProgressTurns,
       consecutiveValidationFailureTurns,
+      requiredDeliverablesSatisfied,
+      satisfiedDeliverablePaths,
+      affirmativeValidationCompleted,
       emptyCompletionRetriesUsed,
       finalizationInterventions,
     },
@@ -514,6 +812,9 @@ export class AgentRunner {
             workspaceDiffersFromBaseline: false,
             consecutiveNoProgressTurns: 0,
             consecutiveValidationFailureTurns: 0,
+            requiredDeliverablesSatisfied: false,
+            satisfiedDeliverablePaths: [],
+            affirmativeValidationCompleted: false,
             emptyCompletionRetriesUsed: 0,
             finalizationInterventions: 0,
           },
@@ -524,16 +825,78 @@ export class AgentRunner {
       : new WorkspaceProgressOrchestrationPolicy(this.#options.orchestration);
     let consecutiveNoProgressTurns = initial.progress.consecutiveNoProgressTurns;
     let consecutiveValidationFailureTurns = initial.progress.consecutiveValidationFailureTurns;
+    let requiredDeliverablesSatisfied = initial.progress.requiredDeliverablesSatisfied;
+    const satisfiedDeliverablePaths = new Set(initial.progress.satisfiedDeliverablePaths);
+    let affirmativeValidationCompleted = initial.progress.affirmativeValidationCompleted;
     let emptyCompletionRetriesUsed = initial.progress.emptyCompletionRetriesUsed;
     let finalizationInterventions = initial.progress.finalizationInterventions;
-    const recordsValidationFailures = this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY;
+    const recordsValidationFailures = this.#options.orchestration?.strategy === VALIDATION_RECOVERY_V3_STRATEGY
+      || this.#options.orchestration?.strategy === VALIDATION_EVIDENCE_V4_STRATEGY
+      || this.#options.orchestration?.strategy === REQUESTED_DELIVERABLE_V5_STRATEGY
+      || this.#options.orchestration?.strategy === VERIFIED_COMPLETION_V6_STRATEGY
+      || this.#options.orchestration?.strategy === COMMAND_VALIDATION_V7_STRATEGY
+      || this.#options.orchestration?.strategy === PATH_CONSTRAINED_V8_STRATEGY
+      || this.#options.orchestration?.strategy === POST_DRAFT_REWRITE_V9_STRATEGY
+      || this.#options.orchestration?.strategy === MATERIAL_DELIVERABLE_V10_STRATEGY
+      || this.#options.orchestration?.strategy === PERIODIC_MATERIAL_V11_STRATEGY
+      || this.#options.orchestration?.strategy === COMMENT_AWARE_V12_STRATEGY
+      || this.#options.orchestration?.strategy === TREE_VERIFIED_V13_STRATEGY
+      || this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY;
+    const tracksRequestedDeliverables =
+      this.#options.orchestration?.strategy === REQUESTED_DELIVERABLE_V5_STRATEGY
+      || this.#options.orchestration?.strategy === VERIFIED_COMPLETION_V6_STRATEGY
+      || this.#options.orchestration?.strategy === COMMAND_VALIDATION_V7_STRATEGY
+      || this.#options.orchestration?.strategy === PATH_CONSTRAINED_V8_STRATEGY
+      || this.#options.orchestration?.strategy === POST_DRAFT_REWRITE_V9_STRATEGY
+      || this.#options.orchestration?.strategy === MATERIAL_DELIVERABLE_V10_STRATEGY
+      || this.#options.orchestration?.strategy === PERIODIC_MATERIAL_V11_STRATEGY
+      || this.#options.orchestration?.strategy === COMMENT_AWARE_V12_STRATEGY
+      || this.#options.orchestration?.strategy === TREE_VERIFIED_V13_STRATEGY
+      || this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY;
+    const tracksVerifiedCompletion =
+      this.#options.orchestration?.strategy === VERIFIED_COMPLETION_V6_STRATEGY
+      || this.#options.orchestration?.strategy === COMMAND_VALIDATION_V7_STRATEGY
+      || this.#options.orchestration?.strategy === PATH_CONSTRAINED_V8_STRATEGY
+      || this.#options.orchestration?.strategy === POST_DRAFT_REWRITE_V9_STRATEGY
+      || this.#options.orchestration?.strategy === MATERIAL_DELIVERABLE_V10_STRATEGY
+      || this.#options.orchestration?.strategy === PERIODIC_MATERIAL_V11_STRATEGY
+      || this.#options.orchestration?.strategy === COMMENT_AWARE_V12_STRATEGY
+      || this.#options.orchestration?.strategy === TREE_VERIFIED_V13_STRATEGY
+      || this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY;
+    const requiresMaterialRequestedDeliverableProgress =
+      this.#options.orchestration?.strategy === MATERIAL_DELIVERABLE_V10_STRATEGY
+      || this.#options.orchestration?.strategy === PERIODIC_MATERIAL_V11_STRATEGY
+      || this.#options.orchestration?.strategy === COMMENT_AWARE_V12_STRATEGY
+      || this.#options.orchestration?.strategy === TREE_VERIFIED_V13_STRATEGY
+      || this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY;
+    const usesCommentAwarePlaceholderDetection =
+      this.#options.orchestration?.strategy === COMMENT_AWARE_V12_STRATEGY
+      || this.#options.orchestration?.strategy === TREE_VERIFIED_V13_STRATEGY
+      || this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY;
+    const requiresActualRequestedDeliverableChange =
+      this.#options.orchestration?.strategy === TREE_VERIFIED_V13_STRATEGY
+      || this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY;
+    const rejectsAllCommentOnlyRequestedDeliverableContent =
+      this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY;
+    const requestedDeliverables = tracksRequestedDeliverables
+      ? extractRequestedDeliverables(this.#options.instruction, session.workspace)
+      : [];
     const emptyCompletionRetryLimit = this.#options.orchestration?.emptyCompletionRetries ?? 0;
     const recordsEmptyCompletionRetries = this.#options.orchestration?.emptyCompletionRetries !== undefined;
-    const currentProgress = (workspaceChanged: boolean): TurnProgress => ({
+    const currentProgress = (
+      workspaceChanged: boolean,
+      validationEvidenceRejected = false,
+    ): TurnProgress => ({
       workspaceChanged,
       workspaceDiffersFromBaseline,
       consecutiveNoProgressTurns,
       ...(recordsValidationFailures ? { consecutiveValidationFailureTurns } : {}),
+      ...(tracksRequestedDeliverables ? { requiredDeliverablesSatisfied } : {}),
+      ...(tracksRequestedDeliverables
+        ? { satisfiedDeliverablePaths: [...satisfiedDeliverablePaths].sort() }
+        : {}),
+      ...(tracksVerifiedCompletion ? { affirmativeValidationCompleted } : {}),
+      ...(validationEvidenceRejected ? { validationEvidenceRejected: true } : {}),
       ...(recordsEmptyCompletionRetries ? { emptyCompletionRetriesUsed } : {}),
       finalizationInterventions,
     });
@@ -563,6 +926,9 @@ export class AgentRunner {
       currentTree = baseline.gitTree;
       workspaceDiffersFromBaseline = false;
     }
+    if (tracksRequestedDeliverables && requestedDeliverables.length === 0) {
+      requiredDeliverablesSatisfied = workspaceDiffersFromBaseline;
+    }
 
     for (let turn = initial.firstTurn; turn <= maxTurns; turn += 1) {
       if (this.#options.signal?.aborted) {
@@ -583,6 +949,15 @@ export class AgentRunner {
               ...(recordsEmptyCompletionRetries ? { emptyCompletionRetriesUsed } : {}),
               finalizationInterventions,
               workspaceDiffersFromBaseline,
+              ...(tracksRequestedDeliverables
+                ? {
+                    requiredDeliverablesSatisfied,
+                    requiredDeliverablePaths: requestedDeliverables.map(
+                      (deliverable) => deliverable.displayPath,
+                    ),
+                    ...(tracksVerifiedCompletion ? { affirmativeValidationCompleted } : {}),
+                  }
+                : {}),
               baseMaxTokens: params.maxTokens,
               tools: this.#options.tools.map((tool) => ({
                 name: tool.name,
@@ -658,9 +1033,17 @@ export class AgentRunner {
       const allowedToolNames = orchestration?.offeredToolNames === undefined
         ? undefined
         : new Set(orchestration.offeredToolNames);
-      const requestTools = allowedToolNames === undefined
+      const offeredTools = allowedToolNames === undefined
         ? this.#toolSchemas
         : this.#toolSchemas.filter((tool) => allowedToolNames.has(tool.name));
+      const requestTools = orchestration?.constrainRequestedDeliverablePaths === undefined
+        ? offeredTools
+        : constrainDirectWritePathSchemas(
+            offeredTools,
+            this.#definitions,
+            orchestration.constrainRequestedDeliverablePaths,
+            orchestration.requireMaterialRequestedDeliverableProgress === true,
+          );
       const requestParams: GenParams = {
         ...params,
         ...(orchestration?.requestMaxTokens === undefined
@@ -685,6 +1068,15 @@ export class AgentRunner {
                   phase: orchestration.phase,
                   ...(orchestration.reason === undefined ? {} : { reason: orchestration.reason }),
                   workspaceDiffersFromBaseline,
+                  ...(tracksRequestedDeliverables
+                    ? {
+                        requiredDeliverablesSatisfied,
+                        requiredDeliverablePaths: requestedDeliverables.map(
+                          (deliverable) => deliverable.displayPath,
+                        ),
+                        ...(tracksVerifiedCompletion ? { affirmativeValidationCompleted } : {}),
+                      }
+                    : {}),
                   consecutiveNoProgressTurns,
                   finalizationInterventions,
                   runUsd,
@@ -716,6 +1108,54 @@ export class AgentRunner {
                           orchestration.rejectTruncatedToolCalls ?? false,
                         requireNonEmptyTextCompletion:
                           orchestration.requireNonEmptyTextCompletion ?? false,
+                        ...(orchestration.requireValidationEvidence === undefined
+                          ? {}
+                          : { requireValidationEvidence: orchestration.requireValidationEvidence }),
+                        ...(orchestration.rejectUnresolvedCompletion === undefined
+                          ? {}
+                          : { rejectUnresolvedCompletion: orchestration.rejectUnresolvedCompletion }),
+                        ...(orchestration.requireAffirmativeValidationEvidence === undefined
+                          ? {}
+                          : {
+                              requireAffirmativeValidationEvidence:
+                                orchestration.requireAffirmativeValidationEvidence,
+                            }),
+                        ...(orchestration.requireRequestedDeliverables === undefined
+                          ? {}
+                          : {
+                              requireRequestedDeliverables:
+                                orchestration.requireRequestedDeliverables,
+                            }),
+                        ...(orchestration.rejectIncompleteCompletion === undefined
+                          ? {}
+                          : {
+                              rejectIncompleteCompletion:
+                                orchestration.rejectIncompleteCompletion,
+                            }),
+                        ...(orchestration.completionRequiresAffirmativeValidation === undefined
+                          ? {}
+                          : {
+                              completionRequiresAffirmativeValidation:
+                                orchestration.completionRequiresAffirmativeValidation,
+                            }),
+                        ...(orchestration.requireCommandPositionValidationEvidence === undefined
+                          ? {}
+                          : {
+                              requireCommandPositionValidationEvidence:
+                                orchestration.requireCommandPositionValidationEvidence,
+                            }),
+                        ...(orchestration.constrainRequestedDeliverablePaths === undefined
+                          ? {}
+                          : {
+                              constrainRequestedDeliverablePaths:
+                                orchestration.constrainRequestedDeliverablePaths,
+                            }),
+                        ...(orchestration.requireMaterialRequestedDeliverableProgress === undefined
+                          ? {}
+                          : {
+                              requireMaterialRequestedDeliverableProgress:
+                                orchestration.requireMaterialRequestedDeliverableProgress,
+                            }),
                       }),
                   ...(orchestration.emptyCompletionRetriesRemaining === undefined
                     ? {}
@@ -840,10 +1280,44 @@ export class AgentRunner {
         if (orchestration?.rejectTextCompletion === true) {
           consecutiveNoProgressTurns += 1;
           if (orchestration.countsAsFinalizationIntervention) finalizationInterventions += 1;
-          messages.push({ role: "user", content: WORKSPACE_PROGRESS_REQUIRED_FEEDBACK });
+          const validationRequired = orchestration.completionRequiresAffirmativeValidation === true;
+          messages.push({
+            role: "user",
+            content: validationRequired
+              ? AFFIRMATIVE_VALIDATION_REQUIRED_FEEDBACK
+              : WORKSPACE_PROGRESS_REQUIRED_FEEDBACK,
+          });
           await this.#endTurn(
             turn,
-            WORKSPACE_PROGRESS_REQUIRED_STOP_REASON,
+            validationRequired
+              ? AFFIRMATIVE_VALIDATION_REQUIRED_STOP_REASON
+              : WORKSPACE_PROGRESS_REQUIRED_STOP_REASON,
+            0,
+            turnUsd,
+            runUsd,
+            currentProgress(false),
+          );
+          continue;
+        }
+        const completionText = nonEmptyResponseText(response);
+        if (
+          (
+            orchestration?.rejectIncompleteCompletion === true
+            || orchestration?.rejectUnresolvedCompletion === true
+          )
+          && completionText !== undefined
+          && (
+            orchestration.rejectIncompleteCompletion === true
+              ? responseIsIncomplete(completionText)
+              : responseIdentifiesUnfinishedWork(completionText)
+          )
+        ) {
+          consecutiveNoProgressTurns += 1;
+          consecutiveValidationFailureTurns += 1;
+          messages.push({ role: "user", content: UNRESOLVED_COMPLETION_RESPONSE_FEEDBACK });
+          await this.#endTurn(
+            turn,
+            UNRESOLVED_COMPLETION_RESPONSE_STOP_REASON,
             0,
             turnUsd,
             runUsd,
@@ -868,7 +1342,6 @@ export class AgentRunner {
           );
           continue;
         }
-        const completionText = nonEmptyResponseText(response);
         if (
           orchestration?.requireNonEmptyTextCompletion === true
           && completionText === undefined
@@ -925,13 +1398,67 @@ export class AgentRunner {
       let workspaceChangedThisTurn = false;
       let successfulToolCallsThisTurn = 0;
       let failedToolCallsThisTurn = 0;
+      let validationEvidenceRejectedThisTurn = false;
+      let affirmativeValidationEvidenceThisTurn = false;
+      let requestedDeliverableChangedThisTurn = false;
+      let requestedDeliverableMateriallyChangedThisTurn = false;
       const rejectTruncatedCalls = orchestration?.rejectTruncatedToolCalls === true
         && response.stopReason === "max_tokens";
       for (const call of calls) {
-        const result = await this.#executeTool(call, turnStart.seq, rejectTruncatedCalls);
+        const rejectNonMaterialForcedWrite =
+          rejectsAllCommentOnlyRequestedDeliverableContent
+          && requiredDeliverablesSatisfied
+          && orchestration?.toolMode === "direct_write_required"
+          && this.#definitions.get(call.name)?.progressRole === "direct_workspace_write"
+          && !directWriteContainsMaterialContent(call, true, true);
+        const result = await this.#executeTool(
+          call,
+          turnStart.seq,
+          rejectTruncatedCalls,
+          rejectNonMaterialForcedWrite,
+        );
         workspaceChangedThisTurn ||= result.workspaceChanged;
-        if (result.isError) failedToolCallsThisTurn += 1;
-        else successfulToolCallsThisTurn += 1;
+        if (result.isError) {
+          if (!rejectNonMaterialForcedWrite) failedToolCallsThisTurn += 1;
+        }
+        else {
+          successfulToolCallsThisTurn += 1;
+          const progressRole = this.#definitions.get(call.name)?.progressRole;
+          if (
+            tracksRequestedDeliverables
+            && (
+              progressRole === "direct_workspace_write"
+              || (call.name === "bash" && result.workspaceChanged)
+            )
+          ) {
+            const touchedDeliverables = requestedDeliverablesTouchedByCall(
+              call,
+              requestedDeliverables,
+              session.workspace,
+            );
+            requestedDeliverableChangedThisTurn ||= touchedDeliverables.length > 0;
+            requestedDeliverableMateriallyChangedThisTurn ||=
+              touchedDeliverables.length > 0
+              && (!requiresActualRequestedDeliverableChange || result.workspaceChanged)
+              && directWriteContainsMaterialContent(
+                call,
+                usesCommentAwarePlaceholderDetection,
+                rejectsAllCommentOnlyRequestedDeliverableContent,
+              );
+            for (const deliverable of touchedDeliverables) {
+              satisfiedDeliverablePaths.add(deliverable.displayPath);
+            }
+          }
+          validationEvidenceRejectedThisTurn ||= orchestration?.requireValidationEvidence === true
+            && rejectsValidationEvidence(call, result.output);
+          affirmativeValidationEvidenceThisTurn ||=
+            orchestration?.requireAffirmativeValidationEvidence === true
+            && (
+              orchestration.requireCommandPositionValidationEvidence === true
+                ? acceptsCommandPositionValidationEvidence(call, result.output)
+                : acceptsAffirmativeValidationEvidence(call, result.output)
+            );
+        }
         if (result.gitTree !== undefined) currentTree = result.gitTree;
         toolResults.push({
           type: "tool_result",
@@ -943,11 +1470,40 @@ export class AgentRunner {
       workspaceDiffersFromBaseline = baselineTree !== undefined && currentTree !== undefined
         ? baselineTree !== currentTree
         : workspaceDiffersFromBaseline || workspaceChangedThisTurn;
-      const failedValidationTurn = workspaceDiffersFromBaseline
+      if (tracksRequestedDeliverables) {
+        requiredDeliverablesSatisfied = requestedDeliverables.length === 0
+          ? workspaceDiffersFromBaseline
+          : requestedDeliverables.every(
+              (deliverable) => satisfiedDeliverablePaths.has(deliverable.displayPath),
+            );
+      }
+      if (tracksVerifiedCompletion) {
+        requestedDeliverableChangedThisTurn ||= requestedDeliverables.length === 0
+          && workspaceChangedThisTurn;
+        if (requestedDeliverableChangedThisTurn) affirmativeValidationCompleted = false;
+        if (affirmativeValidationEvidenceThisTurn) affirmativeValidationCompleted = true;
+      }
+      const qualifyingWorkspaceProgress = tracksRequestedDeliverables
+        ? requiredDeliverablesSatisfied
+        : workspaceDiffersFromBaseline;
+      const strictValidationRejected =
+        orchestration?.requireAffirmativeValidationEvidence === true
+        && !workspaceChangedThisTurn
+        && !affirmativeValidationEvidenceThisTurn
+        && (!tracksVerifiedCompletion || validationEvidenceRejectedThisTurn);
+      validationEvidenceRejectedThisTurn ||= strictValidationRejected
+        && successfulToolCallsThisTurn > 0;
+      const failedValidationTurn = qualifyingWorkspaceProgress
         && orchestration?.preserveValidationOnToolFailure === true
-        && failedToolCallsThisTurn > 0
-        && successfulToolCallsThisTurn === 0;
-      if (workspaceChangedThisTurn) {
+        && (
+          strictValidationRejected
+          || validationEvidenceRejectedThisTurn
+          || (failedToolCallsThisTurn > 0 && successfulToolCallsThisTurn === 0)
+        );
+      const substantiveWorkspaceChange = requiresMaterialRequestedDeliverableProgress
+        ? requestedDeliverableMateriallyChangedThisTurn
+        : workspaceChangedThisTurn && (!tracksRequestedDeliverables || requiredDeliverablesSatisfied);
+      if (substantiveWorkspaceChange) {
         consecutiveNoProgressTurns = 0;
         consecutiveValidationFailureTurns = 0;
       } else if (failedValidationTurn) {
@@ -956,7 +1512,7 @@ export class AgentRunner {
         consecutiveNoProgressTurns += 1;
         consecutiveValidationFailureTurns = 0;
       }
-      if (workspaceDiffersFromBaseline) finalizationInterventions = 0;
+      if (qualifyingWorkspaceProgress) finalizationInterventions = 0;
       else if (orchestration?.countsAsFinalizationIntervention === true) finalizationInterventions += 1;
       messages.push({ role: "user", content: toolResults });
       await this.#endTurn(
@@ -967,7 +1523,7 @@ export class AgentRunner {
         runUsd,
         orchestrationPolicy === undefined
           ? undefined
-          : currentProgress(workspaceChangedThisTurn),
+          : currentProgress(workspaceChangedThisTurn, validationEvidenceRejectedThisTurn),
       );
     }
 
@@ -1002,6 +1558,7 @@ export class AgentRunner {
     call: { name: string; argsJson: string; callId: string },
     planStepId: number,
     rejectTruncated = false,
+    rejectNonMaterialDirectWrite = false,
   ): Promise<ToolExecutionOutcome> {
     const { session } = this.#options;
     const definition = this.#definitions.get(call.name);
@@ -1042,6 +1599,17 @@ export class AgentRunner {
           hint: "Retry with one compact, complete tool call before adding explanatory text.",
         },
       );
+    } else if (rejectNonMaterialDirectWrite) {
+      validationError = new ToolExecutionError(
+        `Refused to replace the requested deliverable with non-material ${call.name} content`,
+        {
+          failureClass: "semantic",
+          code: "NON_MATERIAL_REQUESTED_DELIVERABLE_WRITE",
+          retriable: true,
+          hint:
+            "Write substantive implementation content. Comment-only scratch, investigation, placeholder, TODO, WIP, and stub text is not accepted on a forced progress turn.",
+        },
+      );
     }
 
     const intentKey = createToolIntentKey(
@@ -1050,7 +1618,7 @@ export class AgentRunner {
       planStepId,
     );
     const sideEffect = definition?.sideEffect ?? "none";
-    const prior = rejectTruncated || sideEffect === "none"
+    const prior = rejectTruncated || rejectNonMaterialDirectWrite || sideEffect === "none"
       ? undefined
       : this.#ledger.find(session.id, intentKey)?.result;
 
@@ -1069,7 +1637,12 @@ export class AgentRunner {
     }
 
     let beforeCheckpoint: Checkpoint | undefined;
-    if (!rejectTruncated && this.#options.checkpointManager !== undefined && sideEffect !== "none") {
+    if (
+      !rejectTruncated
+      && !rejectNonMaterialDirectWrite
+      && this.#options.checkpointManager !== undefined
+      && sideEffect !== "none"
+    ) {
       beforeCheckpoint = await session.checkpoint(this.#options.checkpointManager);
     }
 

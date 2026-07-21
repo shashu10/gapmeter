@@ -2,11 +2,34 @@ import type { Policy, TraceReader } from "./types.ts";
 
 export const LEGACY_WORKSPACE_PROGRESS_STRATEGY = "git_tree_finalization_v1" as const;
 export const VALIDATION_FINALIZATION_V2_STRATEGY = "git_tree_validation_finalization_v2" as const;
-export const WORKSPACE_PROGRESS_STRATEGY = "git_tree_validation_recovery_finalization_v3" as const;
+export const VALIDATION_RECOVERY_V3_STRATEGY = "git_tree_validation_recovery_finalization_v3" as const;
+export const VALIDATION_EVIDENCE_V4_STRATEGY = "git_tree_validation_evidence_recovery_finalization_v4" as const;
+export const REQUESTED_DELIVERABLE_V5_STRATEGY =
+  "requested_deliverable_affirmative_validation_finalization_v5" as const;
+export const VERIFIED_COMPLETION_V6_STRATEGY = "requested_deliverable_verified_completion_v6" as const;
+export const COMMAND_VALIDATION_V7_STRATEGY = "requested_deliverable_command_validation_v7" as const;
+export const PATH_CONSTRAINED_V8_STRATEGY = "requested_path_constrained_validation_v8" as const;
+export const POST_DRAFT_REWRITE_V9_STRATEGY = "requested_path_redraft_validation_v9" as const;
+export const MATERIAL_DELIVERABLE_V10_STRATEGY = "material_requested_path_progress_v10" as const;
+export const PERIODIC_MATERIAL_V11_STRATEGY = "periodic_material_requested_path_progress_v11" as const;
+export const COMMENT_AWARE_V12_STRATEGY = "comment_aware_periodic_requested_path_progress_v12" as const;
+export const TREE_VERIFIED_V13_STRATEGY = "tree_verified_periodic_requested_path_progress_v13" as const;
+export const WORKSPACE_PROGRESS_STRATEGY = "guarded_material_requested_path_progress_v14" as const;
 
 export type WorkspaceProgressStrategy =
   | typeof LEGACY_WORKSPACE_PROGRESS_STRATEGY
   | typeof VALIDATION_FINALIZATION_V2_STRATEGY
+  | typeof VALIDATION_RECOVERY_V3_STRATEGY
+  | typeof VALIDATION_EVIDENCE_V4_STRATEGY
+  | typeof REQUESTED_DELIVERABLE_V5_STRATEGY
+  | typeof VERIFIED_COMPLETION_V6_STRATEGY
+  | typeof COMMAND_VALIDATION_V7_STRATEGY
+  | typeof PATH_CONSTRAINED_V8_STRATEGY
+  | typeof POST_DRAFT_REWRITE_V9_STRATEGY
+  | typeof MATERIAL_DELIVERABLE_V10_STRATEGY
+  | typeof PERIODIC_MATERIAL_V11_STRATEGY
+  | typeof COMMENT_AWARE_V12_STRATEGY
+  | typeof TREE_VERIFIED_V13_STRATEGY
   | typeof WORKSPACE_PROGRESS_STRATEGY;
 
 export interface WorkspaceProgressConfig {
@@ -23,11 +46,11 @@ export interface WorkspaceProgressConfig {
   readonly validationTurnsAfterMutation?: number;
   /** v2/v3: output cap for the reserved response-only request. */
   readonly finalResponseMaxTokens?: number;
-  /** v3 only: output cap for validation and validation-repair requests. */
+  /** v3+: output cap for validation and validation-repair requests. */
   readonly validationMaxTokens?: number;
-  /** v3 only: retries allowed after the first all-error validation tool turn. */
+  /** v3+: retries allowed after the first rejected validation turn. */
   readonly validationFailureRetries?: number;
-  /** v3 only: retries allowed after an empty reserved completion response. */
+  /** v3+: retries allowed after an empty reserved completion response. */
   readonly emptyCompletionRetries?: number;
 }
 
@@ -46,6 +69,12 @@ export interface OrchestrationPolicyContext {
   readonly emptyCompletionRetriesUsed?: number;
   readonly finalizationInterventions: number;
   readonly workspaceDiffersFromBaseline: boolean;
+  /** v5: every explicitly requested workspace deliverable exists and differs from its baseline. */
+  readonly requiredDeliverablesSatisfied?: boolean;
+  /** v5: normalized workspace-relative paths extracted from explicit output instructions. */
+  readonly requiredDeliverablePaths?: readonly string[];
+  /** v6: a successful fail-loud validation occurred after the latest requested-deliverable write. */
+  readonly affirmativeValidationCompleted?: boolean;
   readonly baseMaxTokens?: number;
   readonly tools: readonly ProgressToolDescriptor[];
 }
@@ -75,16 +104,34 @@ export interface OrchestrationPolicyDecision {
   readonly finalResponseReserved?: boolean;
   /** Present for v2 decisions; routes a tool-free draft response through the reserved completion request. */
   readonly deferTextCompletionToFinalResponse?: boolean;
-  /** v3: failed tool-only validation turns do not consume the success allowance. */
+  /** v3/v4/v5: rejected validation turns do not consume the success allowance. */
   readonly preserveValidationOnToolFailure?: boolean;
-  /** v3: never dispatch tool calls from a provider response truncated at max_tokens. */
+  /** v3/v4/v5: never dispatch tool calls from a provider response truncated at max_tokens. */
   readonly rejectTruncatedToolCalls?: boolean;
-  /** v3: remaining bounded repair requests after an all-error validation turn. */
+  /** v3/v4/v5: remaining bounded repair requests after a rejected validation turn. */
   readonly validationFailureRetriesRemaining?: number;
-  /** v3: remaining bounded retries after an empty reserved completion. */
+  /** v3/v4/v5: remaining bounded retries after an empty reserved completion. */
   readonly emptyCompletionRetriesRemaining?: number;
-  /** v3: a response-only completion must contain non-whitespace text. */
+  /** v3/v4/v5: a response-only completion must contain non-whitespace text. */
   readonly requireNonEmptyTextCompletion?: boolean;
+  /** v4: successful validation-looking shell calls must contain decisive failure semantics. */
+  readonly requireValidationEvidence?: boolean;
+  /** v4: a final response that explicitly identifies unfinished work is rejected. */
+  readonly rejectUnresolvedCompletion?: boolean;
+  /** v5: a validation phase advances only after affirmative, fail-loud evidence. */
+  readonly requireAffirmativeValidationEvidence?: boolean;
+  /** v5: requested deliverables, when detectable, replace arbitrary workspace mutation as progress. */
+  readonly requireRequestedDeliverables?: boolean;
+  /** v5: investigation, proposed actions, and other non-completion responses are rejected. */
+  readonly rejectIncompleteCompletion?: boolean;
+  /** v6: completion text is rejected until a fail-loud validation succeeds. */
+  readonly completionRequiresAffirmativeValidation?: boolean;
+  /** v7: shell validators must be executable checks, not keywords in embedded data. */
+  readonly requireCommandPositionValidationEvidence?: boolean;
+  /** v8: direct-write path schemas are narrowed to missing explicit deliverables. */
+  readonly constrainRequestedDeliverablePaths?: readonly string[];
+  /** v10: placeholder-only and auxiliary mutations do not reset requested-output progress. */
+  readonly requireMaterialRequestedDeliverableProgress?: boolean;
   readonly rejectTextCompletion: boolean;
   readonly countsAsFinalizationIntervention: boolean;
   readonly haltReason?: string;
@@ -117,6 +164,17 @@ function validateConfig(config: WorkspaceProgressConfig): void {
   if (
     config.strategy !== LEGACY_WORKSPACE_PROGRESS_STRATEGY
     && config.strategy !== VALIDATION_FINALIZATION_V2_STRATEGY
+    && config.strategy !== VALIDATION_RECOVERY_V3_STRATEGY
+    && config.strategy !== VALIDATION_EVIDENCE_V4_STRATEGY
+    && config.strategy !== REQUESTED_DELIVERABLE_V5_STRATEGY
+    && config.strategy !== VERIFIED_COMPLETION_V6_STRATEGY
+    && config.strategy !== COMMAND_VALIDATION_V7_STRATEGY
+    && config.strategy !== PATH_CONSTRAINED_V8_STRATEGY
+    && config.strategy !== POST_DRAFT_REWRITE_V9_STRATEGY
+    && config.strategy !== MATERIAL_DELIVERABLE_V10_STRATEGY
+    && config.strategy !== PERIODIC_MATERIAL_V11_STRATEGY
+    && config.strategy !== COMMENT_AWARE_V12_STRATEGY
+    && config.strategy !== TREE_VERIFIED_V13_STRATEGY
     && config.strategy !== WORKSPACE_PROGRESS_STRATEGY
   ) {
     throw new TypeError(`Unsupported orchestration strategy: ${String(config.strategy)}`);
@@ -141,6 +199,17 @@ function validateConfig(config: WorkspaceProgressConfig): void {
   }
   if (
     config.strategy === VALIDATION_FINALIZATION_V2_STRATEGY
+    || config.strategy === VALIDATION_RECOVERY_V3_STRATEGY
+    || config.strategy === VALIDATION_EVIDENCE_V4_STRATEGY
+    || config.strategy === REQUESTED_DELIVERABLE_V5_STRATEGY
+    || config.strategy === VERIFIED_COMPLETION_V6_STRATEGY
+    || config.strategy === COMMAND_VALIDATION_V7_STRATEGY
+    || config.strategy === PATH_CONSTRAINED_V8_STRATEGY
+    || config.strategy === POST_DRAFT_REWRITE_V9_STRATEGY
+    || config.strategy === MATERIAL_DELIVERABLE_V10_STRATEGY
+    || config.strategy === PERIODIC_MATERIAL_V11_STRATEGY
+    || config.strategy === COMMENT_AWARE_V12_STRATEGY
+    || config.strategy === TREE_VERIFIED_V13_STRATEGY
     || config.strategy === WORKSPACE_PROGRESS_STRATEGY
   ) {
     if (
@@ -158,20 +227,33 @@ function validateConfig(config: WorkspaceProgressConfig): void {
       throw new RangeError("finalResponseMaxTokens must be a positive integer for v2/v3");
     }
   }
-  if (config.strategy === WORKSPACE_PROGRESS_STRATEGY) {
+  if (
+    config.strategy === VALIDATION_RECOVERY_V3_STRATEGY
+    || config.strategy === VALIDATION_EVIDENCE_V4_STRATEGY
+    || config.strategy === REQUESTED_DELIVERABLE_V5_STRATEGY
+    || config.strategy === VERIFIED_COMPLETION_V6_STRATEGY
+    || config.strategy === COMMAND_VALIDATION_V7_STRATEGY
+    || config.strategy === PATH_CONSTRAINED_V8_STRATEGY
+    || config.strategy === POST_DRAFT_REWRITE_V9_STRATEGY
+    || config.strategy === MATERIAL_DELIVERABLE_V10_STRATEGY
+    || config.strategy === PERIODIC_MATERIAL_V11_STRATEGY
+    || config.strategy === COMMENT_AWARE_V12_STRATEGY
+    || config.strategy === TREE_VERIFIED_V13_STRATEGY
+    || config.strategy === WORKSPACE_PROGRESS_STRATEGY
+  ) {
     if (
       typeof config.validationMaxTokens !== "number"
       || !Number.isInteger(config.validationMaxTokens)
       || config.validationMaxTokens < 1
     ) {
-      throw new RangeError("validationMaxTokens must be a positive integer for v3");
+      throw new RangeError("validationMaxTokens must be a positive integer for v3/v4/v5");
     }
     if (
       typeof config.validationFailureRetries !== "number"
       || !Number.isInteger(config.validationFailureRetries)
       || config.validationFailureRetries < 0
     ) {
-      throw new RangeError("validationFailureRetries must be a non-negative integer for v3");
+      throw new RangeError("validationFailureRetries must be a non-negative integer for v3/v4/v5");
     }
     if (
       config.emptyCompletionRetries !== undefined
@@ -180,7 +262,7 @@ function validateConfig(config: WorkspaceProgressConfig): void {
         || config.emptyCompletionRetries < 0
       )
     ) {
-      throw new RangeError("emptyCompletionRetries must be a non-negative integer for v3");
+      throw new RangeError("emptyCompletionRetries must be a non-negative integer for v3/v4/v5");
     }
   }
 }
@@ -211,7 +293,127 @@ export class WorkspaceProgressOrchestrationPolicy implements OrchestrationPolicy
     if (this.#config.strategy === VALIDATION_FINALIZATION_V2_STRATEGY) {
       return this.#decideV2(ctx);
     }
-    return this.#decideV3(ctx);
+    if (this.#config.strategy === VALIDATION_RECOVERY_V3_STRATEGY) {
+      return this.#decideV3(ctx);
+    }
+    if (this.#config.strategy === VALIDATION_EVIDENCE_V4_STRATEGY) {
+      return this.#decideV4(ctx);
+    }
+    if (this.#config.strategy === REQUESTED_DELIVERABLE_V5_STRATEGY) {
+      return this.#decideV5(ctx);
+    }
+    if (this.#config.strategy === VERIFIED_COMPLETION_V6_STRATEGY) {
+      return this.#decideV6(ctx);
+    }
+    if (this.#config.strategy === COMMAND_VALIDATION_V7_STRATEGY) {
+      return {
+        ...this.#decideV6(ctx),
+        requireCommandPositionValidationEvidence: true,
+      };
+    }
+    if (this.#config.strategy === PATH_CONSTRAINED_V8_STRATEGY) {
+      return this.#decideV8(ctx);
+    }
+    if (this.#config.strategy === POST_DRAFT_REWRITE_V9_STRATEGY) {
+      return this.#decideV9(ctx);
+    }
+    if (this.#config.strategy === MATERIAL_DELIVERABLE_V10_STRATEGY) {
+      return {
+        ...this.#decideV9(ctx),
+        requireMaterialRequestedDeliverableProgress: true,
+      };
+    }
+    const decision = this.#decideV11(ctx);
+    if (
+      this.#config.strategy === WORKSPACE_PROGRESS_STRATEGY
+      && decision.toolMode === "direct_write_required"
+    ) {
+      return {
+        ...decision,
+        control: `${decision.control}\nWRITE GUARD: a comment-only scratch note is not an implementation and will be rejected before it can replace the existing requested deliverable. Submit substantive deliverable content on this turn.`,
+      };
+    }
+    return decision;
+  }
+
+  #decideV11(ctx: OrchestrationPolicyContext): OrchestrationPolicyDecision {
+    const redraftThreshold = Math.max(3, this.#config.draftAfterNoProgressTurns * 3);
+    const paths = ctx.requiredDeliverablePaths ?? [];
+    const postDraftPressureApplies = ctx.requiredDeliverablesSatisfied === true
+      && ctx.affirmativeValidationCompleted !== true
+      && paths.length > 0
+      && ctx.consecutiveNoProgressTurns >= redraftThreshold;
+    const pressureTurn = postDraftPressureApplies
+      && ctx.consecutiveNoProgressTurns % redraftThreshold === 0;
+    if (pressureTurn) {
+      return {
+        ...this.#decideV9(ctx),
+        requireMaterialRequestedDeliverableProgress: true,
+      };
+    }
+    const decision = this.#decideV8(postDraftPressureApplies
+      ? { ...ctx, consecutiveNoProgressTurns: 0 }
+      : ctx);
+    const turnsUntilPressure = postDraftPressureApplies
+      ? redraftThreshold - (ctx.consecutiveNoProgressTurns % redraftThreshold)
+      : undefined;
+    return {
+      ...decision,
+      ...(turnsUntilPressure === undefined
+        ? {}
+        : {
+            control: `${decision.control}\nBOUNDED WORK WINDOW: inspect or implement now; a substantive update to ${paths.join(", ")} will be required again in ${turnsUntilPressure} turn(s). Placeholder-only and auxiliary writes do not reset this window.`,
+          }),
+      requireMaterialRequestedDeliverableProgress: true,
+    };
+  }
+
+  #decideV8(ctx: OrchestrationPolicyContext): OrchestrationPolicyDecision {
+    const missingExplicitDeliverable = ctx.requiredDeliverablesSatisfied === false
+      && (ctx.requiredDeliverablePaths?.length ?? 0) > 0;
+    const decision = this.#decideV6(missingExplicitDeliverable
+      ? {
+          ...ctx,
+          finalizationInterventions: Math.min(
+            ctx.finalizationInterventions,
+            Math.max(0, this.#config.maxFinalizationInterventions - 1),
+          ),
+        }
+      : ctx);
+    return {
+      ...decision,
+      requireCommandPositionValidationEvidence: true,
+      ...(missingExplicitDeliverable
+        ? { constrainRequestedDeliverablePaths: ctx.requiredDeliverablePaths }
+        : {}),
+    };
+  }
+
+  #decideV9(ctx: OrchestrationPolicyContext): OrchestrationPolicyDecision {
+    const decision = this.#decideV8(ctx);
+    const redraftThreshold = Math.max(3, this.#config.draftAfterNoProgressTurns * 3);
+    const paths = ctx.requiredDeliverablePaths ?? [];
+    const redraftRequired = ctx.requiredDeliverablesSatisfied === true
+      && ctx.affirmativeValidationCompleted !== true
+      && paths.length > 0
+      && ctx.consecutiveNoProgressTurns >= redraftThreshold;
+    if (!redraftRequired) return decision;
+
+    const directWrites = ctx.tools.filter((tool) => tool.progressRole === "direct_workspace_write");
+    const preferredWrite = directWrites.find((tool) => tool.name === "write_file") ?? directWrites[0];
+    return {
+      ...decision,
+      phase: "draft_required",
+      reason: "no_progress",
+      control: `${decision.control}\nPOST-DRAFT UPDATE REQUIRED: ${ctx.consecutiveNoProgressTurns} consecutive turns have passed without a workspace change. Stop further reconnaissance and replace or materially update the requested deliverable now. Write only one of these exact paths: ${paths.join(", ")}. Do not create another scratch, notes, inventory, or test file on this turn.`,
+      requestMaxTokens: clampMaxTokens(ctx.baseMaxTokens, this.#config.draftMaxTokens),
+      ...(directWrites.length > 0 ? { offeredToolNames: directWrites.map((tool) => tool.name) } : {}),
+      ...(preferredWrite === undefined ? { toolChoice: "required" as const } : { toolChoice: { name: preferredWrite.name } }),
+      toolMode: "direct_write_required",
+      requireAffirmativeValidationEvidence: false,
+      constrainRequestedDeliverablePaths: paths,
+      rejectTextCompletion: true,
+    };
   }
 
   #decideLegacy(ctx: OrchestrationPolicyContext): OrchestrationPolicyDecision {
@@ -578,6 +780,157 @@ export class WorkspaceProgressOrchestrationPolicy implements OrchestrationPolicy
       deferTextCompletionToFinalResponse: true,
       ...recoveryFields,
       rejectTextCompletion: false,
+      countsAsFinalizationIntervention: false,
+    };
+  }
+
+  #decideV4(ctx: OrchestrationPolicyContext): OrchestrationPolicyDecision {
+    const decision = this.#decideV3(ctx);
+    const validationPhase = decision.action === "continue"
+      && decision.toolMode !== "none"
+      && (decision.phase === "validate" || decision.phase === "finalize");
+    const unresolvedCompletionGuard = decision.action === "continue"
+      && (
+        decision.phase === "final_response"
+        || decision.deferTextCompletionToFinalResponse === true
+      );
+    const retryControl = decision.reason === "validation_failure_retry"
+      ? `${decision.control}\nVALIDATION EVIDENCE REJECTED: a zero-exit command that only printed observations or mismatches is not a pass. Correct the deliverable if any mismatch was observed. Otherwise use an assertion, a real test runner, or explicit failure exit semantics; do not run another print-only experiment.`
+      : decision.control;
+    const finalControl = unresolvedCompletionGuard
+      ? `${retryControl}\nDo not claim completion while identifying work that still needs to be fixed, run, checked, or implemented.`
+      : retryControl;
+    return {
+      ...decision,
+      control: finalControl,
+      requireValidationEvidence: validationPhase,
+      rejectUnresolvedCompletion: unresolvedCompletionGuard,
+    };
+  }
+
+  #decideV5(ctx: OrchestrationPolicyContext): OrchestrationPolicyDecision {
+    const requiredDeliverablesSatisfied = ctx.requiredDeliverablesSatisfied
+      ?? ctx.workspaceDiffersFromBaseline;
+    const decision = this.#decideV4({
+      ...ctx,
+      workspaceDiffersFromBaseline: requiredDeliverablesSatisfied,
+    });
+    const validationPhase = decision.action === "continue"
+      && decision.toolMode !== "none"
+      && (decision.phase === "validate" || decision.phase === "finalize");
+    const completionPhase = decision.action === "continue"
+      && (
+        decision.phase === "final_response"
+        || decision.deferTextCompletionToFinalResponse === true
+      );
+    const paths = ctx.requiredDeliverablePaths ?? [];
+    const deliverableStatus = paths.length === 0
+      ? `Requested deliverable change detected: ${requiredDeliverablesSatisfied ? "yes" : "no"}.`
+      : `Requested deliverables satisfied: ${requiredDeliverablesSatisfied ? "yes" : "no"}. Detected paths: ${paths.join(", ")}.`;
+    const normalizedControl = decision.control.replace(
+      /Persistent workspace change from the run baseline: (?:yes|no)\./,
+      deliverableStatus,
+    );
+    const control = requiredDeliverablesSatisfied
+      ? normalizedControl
+      : `${normalizedControl}\nREQUESTED DELIVERABLE REQUIRED: auxiliary scripts, notes, tests, and unrelated edits do not count. Create or modify the detected requested path before validating or finishing.`;
+    return {
+      ...decision,
+      control,
+      requireAffirmativeValidationEvidence: validationPhase,
+      requireRequestedDeliverables: true,
+      rejectIncompleteCompletion: completionPhase,
+    };
+  }
+
+  #decideV6(ctx: OrchestrationPolicyContext): OrchestrationPolicyDecision {
+    const requiredDeliverablesSatisfied = ctx.requiredDeliverablesSatisfied
+      ?? ctx.workspaceDiffersFromBaseline;
+    if (!requiredDeliverablesSatisfied || ctx.consecutiveValidationFailureTurns > 0) {
+      return this.#decideV5(ctx);
+    }
+    if (!ctx.tools.some((tool) => tool.name === "bash")) {
+      const fallback = this.#decideV4({
+        ...ctx,
+        workspaceDiffersFromBaseline: requiredDeliverablesSatisfied,
+      });
+      return {
+        ...fallback,
+        requireRequestedDeliverables: true,
+        rejectIncompleteCompletion: fallback.rejectUnresolvedCompletion,
+        completionRequiresAffirmativeValidation: false,
+      };
+    }
+
+    const remainingTurns = Math.max(0, ctx.maxTurns - ctx.turn + 1);
+    const paths = ctx.requiredDeliverablePaths ?? [];
+    const status = [
+      `Turn ${ctx.turn} of ${ctx.maxTurns}; ${remainingTurns} request(s) remain including this one.`,
+      spendText(ctx.runUsd, ctx.maxUsd),
+      paths.length === 0
+        ? "Requested deliverable change detected: yes."
+        : `Requested deliverables satisfied: yes. Detected paths: ${paths.join(", ")}.`,
+      `Affirmative validation after the latest deliverable write: ${ctx.affirmativeValidationCompleted ? "yes" : "no"}.`,
+    ].join(" ");
+    const validationFailureRetries = this.#config.validationFailureRetries!;
+    const emptyCompletionRetriesRemaining = this.#config.emptyCompletionRetries === undefined
+      ? undefined
+      : Math.max(0, this.#config.emptyCompletionRetries - (ctx.emptyCompletionRetriesUsed ?? 0));
+    const common = {
+      preserveValidationOnToolFailure: true,
+      rejectTruncatedToolCalls: true,
+      validationFailureRetriesRemaining: validationFailureRetries,
+      ...(emptyCompletionRetriesRemaining === undefined
+        ? {}
+        : { emptyCompletionRetriesRemaining }),
+      requireRequestedDeliverables: true,
+    } as const;
+
+    if (ctx.affirmativeValidationCompleted) {
+      return {
+        action: "continue",
+        phase: "final_response",
+        reason: "final_response_reserve",
+        control: `${status}\nFINAL RESPONSE REQUIRED: tools are disabled. Give a concise, non-empty, past-tense completion summary of the requested deliverables and validation already performed; do not begin or propose more work.`,
+        requestMaxTokens: clampMaxTokens(ctx.baseMaxTokens, this.#config.finalResponseMaxTokens!),
+        offeredToolNames: [],
+        toolChoice: "none",
+        toolMode: "none",
+        validationTurnsRemaining: 0,
+        finalResponseReserved: true,
+        deferTextCompletionToFinalResponse: false,
+        ...common,
+        requireNonEmptyTextCompletion: true,
+        requireValidationEvidence: false,
+        rejectUnresolvedCompletion: true,
+        requireAffirmativeValidationEvidence: false,
+        rejectIncompleteCompletion: true,
+        completionRequiresAffirmativeValidation: false,
+        rejectTextCompletion: false,
+        countsAsFinalizationIntervention: false,
+      };
+    }
+
+    const turnReserve = remainingTurns <= Math.max(1, this.#config.reserveTurns);
+    return {
+      action: "continue",
+      phase: turnReserve ? "validate" : "work",
+      ...(turnReserve ? { reason: "turn_reserve" as const } : {}),
+      control: `${status}\nIMPLEMENTATION AND VALIDATION REQUIRED: the requested path exists, but existence alone does not mean it is complete. Continue inspecting and implementing as needed. Before claiming completion, run one focused fail-loud validation against the task's exact interface; it must exit nonzero on any mismatch. Ordinary reads and exploratory commands are allowed and are not validation failures.`,
+      requestMaxTokens: ctx.baseMaxTokens,
+      ...(turnReserve && ctx.tools.length > 0 ? { toolChoice: "required" as const } : {}),
+      toolMode: turnReserve && ctx.tools.length > 0 ? "validation_required" : "auto",
+      validationTurnsRemaining: 1,
+      finalResponseReserved: false,
+      deferTextCompletionToFinalResponse: false,
+      ...common,
+      requireNonEmptyTextCompletion: false,
+      requireValidationEvidence: true,
+      rejectUnresolvedCompletion: true,
+      requireAffirmativeValidationEvidence: true,
+      rejectIncompleteCompletion: true,
+      completionRequiresAffirmativeValidation: true,
+      rejectTextCompletion: true,
       countsAsFinalizationIntervention: false,
     };
   }

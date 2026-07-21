@@ -14,15 +14,29 @@ import {
   OUTPUT_LIMIT_REASON,
   RESPONSE_ONLY_TOOL_CALL_REASON,
   RESPONSE_ONLY_TOOL_CALL_STOP_REASON,
+  UNRESOLVED_COMPLETION_RESPONSE_FEEDBACK,
+  UNRESOLVED_COMPLETION_RESPONSE_STOP_REASON,
   WORKSPACE_PROGRESS_REQUIRED_STOP_REASON,
 } from "../src/kernel/agent.ts";
 import { ATOMIC_TOOL_EXCHANGE_STRATEGY } from "../src/kernel/context-assembly.ts";
+import { GitCheckpointManager } from "../src/kernel/checkpoint.ts";
 import type { EventPayload, KernelEvent } from "../src/kernel/events.ts";
 import { replayDeterministically } from "../src/kernel/replay.ts";
 import { RunSession } from "../src/kernel/run.ts";
 import { readTraceFile, semanticEvent } from "../src/kernel/trace.ts";
 import {
+  COMMENT_AWARE_V12_STRATEGY,
+  COMMAND_VALIDATION_V7_STRATEGY,
   LEGACY_WORKSPACE_PROGRESS_STRATEGY,
+  MATERIAL_DELIVERABLE_V10_STRATEGY,
+  PATH_CONSTRAINED_V8_STRATEGY,
+  PERIODIC_MATERIAL_V11_STRATEGY,
+  POST_DRAFT_REWRITE_V9_STRATEGY,
+  REQUESTED_DELIVERABLE_V5_STRATEGY,
+  TREE_VERIFIED_V13_STRATEGY,
+  VERIFIED_COMPLETION_V6_STRATEGY,
+  VALIDATION_EVIDENCE_V4_STRATEGY,
+  VALIDATION_RECOVERY_V3_STRATEGY,
   VALIDATION_FINALIZATION_V2_STRATEGY,
   WORKSPACE_PROGRESS_STRATEGY,
   WorkspaceProgressOrchestrationPolicy,
@@ -38,6 +52,19 @@ async function temporaryDirectory(prefix: string): Promise<string> {
   const directory = await mkdtemp(join(tmpdir(), prefix));
   temporaryDirectories.push(directory);
   return directory;
+}
+
+async function initializeGitRepository(workspace: string): Promise<void> {
+  const process = Bun.spawn(["git", "init", "-b", "main"], {
+    cwd: workspace,
+    stdout: "ignore",
+    stderr: "pipe",
+  });
+  const [stderr, code] = await Promise.all([
+    new Response(process.stderr).text(),
+    process.exited,
+  ]);
+  if (code !== 0) throw new Error(stderr);
 }
 
 afterEach(async () => {
@@ -72,10 +99,98 @@ function v2Config(overrides: Partial<WorkspaceProgressConfig> = {}): WorkspacePr
 function v3Config(overrides: Partial<WorkspaceProgressConfig> = {}): WorkspaceProgressConfig {
   return {
     ...v2Config(),
-    strategy: WORKSPACE_PROGRESS_STRATEGY,
+    strategy: VALIDATION_RECOVERY_V3_STRATEGY,
     validationMaxTokens: 128,
     validationFailureRetries: 2,
     emptyCompletionRetries: 1,
+    ...overrides,
+  };
+}
+
+function v4Config(overrides: Partial<WorkspaceProgressConfig> = {}): WorkspaceProgressConfig {
+  return {
+    ...v3Config(),
+    strategy: VALIDATION_EVIDENCE_V4_STRATEGY,
+    ...overrides,
+  };
+}
+
+function v5Config(overrides: Partial<WorkspaceProgressConfig> = {}): WorkspaceProgressConfig {
+  return {
+    ...v4Config(),
+    strategy: REQUESTED_DELIVERABLE_V5_STRATEGY,
+    ...overrides,
+  };
+}
+
+function v6Config(overrides: Partial<WorkspaceProgressConfig> = {}): WorkspaceProgressConfig {
+  return {
+    ...v5Config(),
+    strategy: VERIFIED_COMPLETION_V6_STRATEGY,
+    ...overrides,
+  };
+}
+
+function v7Config(overrides: Partial<WorkspaceProgressConfig> = {}): WorkspaceProgressConfig {
+  return {
+    ...v6Config(),
+    strategy: COMMAND_VALIDATION_V7_STRATEGY,
+    ...overrides,
+  };
+}
+
+function v8Config(overrides: Partial<WorkspaceProgressConfig> = {}): WorkspaceProgressConfig {
+  return {
+    ...v7Config(),
+    strategy: PATH_CONSTRAINED_V8_STRATEGY,
+    ...overrides,
+  };
+}
+
+function v9Config(overrides: Partial<WorkspaceProgressConfig> = {}): WorkspaceProgressConfig {
+  return {
+    ...v8Config(),
+    strategy: POST_DRAFT_REWRITE_V9_STRATEGY,
+    ...overrides,
+  };
+}
+
+function v10Config(overrides: Partial<WorkspaceProgressConfig> = {}): WorkspaceProgressConfig {
+  return {
+    ...v9Config(),
+    strategy: MATERIAL_DELIVERABLE_V10_STRATEGY,
+    ...overrides,
+  };
+}
+
+function v11Config(overrides: Partial<WorkspaceProgressConfig> = {}): WorkspaceProgressConfig {
+  return {
+    ...v10Config(),
+    strategy: PERIODIC_MATERIAL_V11_STRATEGY,
+    ...overrides,
+  };
+}
+
+function v12Config(overrides: Partial<WorkspaceProgressConfig> = {}): WorkspaceProgressConfig {
+  return {
+    ...v11Config(),
+    strategy: COMMENT_AWARE_V12_STRATEGY,
+    ...overrides,
+  };
+}
+
+function v13Config(overrides: Partial<WorkspaceProgressConfig> = {}): WorkspaceProgressConfig {
+  return {
+    ...v12Config(),
+    strategy: TREE_VERIFIED_V13_STRATEGY,
+    ...overrides,
+  };
+}
+
+function v14Config(overrides: Partial<WorkspaceProgressConfig> = {}): WorkspaceProgressConfig {
+  return {
+    ...v13Config(),
+    strategy: WORKSPACE_PROGRESS_STRATEGY,
     ...overrides,
   };
 }
@@ -221,15 +336,15 @@ describe("workspace-progress orchestration policy", () => {
     expect(() => new WorkspaceProgressOrchestrationPolicy({
       ...v3Config(),
       validationMaxTokens: undefined,
-    })).toThrow("validationMaxTokens must be a positive integer for v3");
+    })).toThrow("validationMaxTokens must be a positive integer for v3/v4");
     expect(() => new WorkspaceProgressOrchestrationPolicy({
       ...v3Config(),
       validationFailureRetries: -1,
-    })).toThrow("validationFailureRetries must be a non-negative integer for v3");
+    })).toThrow("validationFailureRetries must be a non-negative integer for v3/v4");
     expect(() => new WorkspaceProgressOrchestrationPolicy({
       ...v3Config(),
       emptyCompletionRetries: -1,
-    })).toThrow("emptyCompletionRetries must be a non-negative integer for v3");
+    })).toThrow("emptyCompletionRetries must be a non-negative integer for v3/v4");
 
     expect(() => new WorkspaceProgressOrchestrationPolicy({
       strategy: LEGACY_WORKSPACE_PROGRESS_STRATEGY,
@@ -487,6 +602,218 @@ describe("workspace-progress orchestration policy", () => {
       validationFailureRetriesRemaining: 0,
     });
     expect(exhausted.haltReason).toContain("3 consecutive turns");
+  });
+
+  test("v4 records validation evidence and unresolved-completion guards without changing v3", () => {
+    const v4 = new WorkspaceProgressOrchestrationPolicy(v4Config());
+    const validate = v4.decide(policyContext({ consecutiveNoProgressTurns: 0 }), EMPTY_TRACE_READER);
+    expect(validate).toMatchObject({
+      phase: "validate",
+      requireValidationEvidence: true,
+      rejectUnresolvedCompletion: true,
+    });
+
+    const retry = v4.decide(policyContext({
+      consecutiveNoProgressTurns: 0,
+      consecutiveValidationFailureTurns: 1,
+    }), EMPTY_TRACE_READER);
+    expect(retry).toMatchObject({
+      phase: "validate",
+      reason: "validation_failure_retry",
+      requireValidationEvidence: true,
+    });
+    expect(retry.control).toContain("zero-exit command that only printed observations");
+
+    const finalResponse = v4.decide(
+      policyContext({ consecutiveNoProgressTurns: 2 }),
+      EMPTY_TRACE_READER,
+    );
+    expect(finalResponse).toMatchObject({
+      phase: "final_response",
+      requireValidationEvidence: false,
+      rejectUnresolvedCompletion: true,
+    });
+
+    const v3 = new WorkspaceProgressOrchestrationPolicy(v3Config()).decide(
+      policyContext({ consecutiveNoProgressTurns: 0 }),
+      EMPTY_TRACE_READER,
+    );
+    expect(v3.requireValidationEvidence).toBeUndefined();
+    expect(v3.rejectUnresolvedCompletion).toBeUndefined();
+  });
+
+  test("v5 treats an auxiliary mutation as no deliverable progress and requires affirmative validation", () => {
+    const policy = new WorkspaceProgressOrchestrationPolicy(v5Config());
+    const missing = policy.decide(policyContext({
+      workspaceDiffersFromBaseline: true,
+      requiredDeliverablesSatisfied: false,
+      requiredDeliverablePaths: ["eval.scm"],
+      consecutiveNoProgressTurns: 2,
+    }), EMPTY_TRACE_READER);
+    expect(missing).toMatchObject({
+      phase: "draft_required",
+      toolChoice: { name: "write_file" },
+      requireRequestedDeliverables: true,
+      requireAffirmativeValidationEvidence: false,
+    });
+    expect(missing.control).toContain("Requested deliverables satisfied: no");
+    expect(missing.control).toContain("Detected paths: eval.scm");
+    expect(missing.control).toContain("auxiliary scripts");
+
+    const validate = policy.decide(policyContext({
+      workspaceDiffersFromBaseline: true,
+      requiredDeliverablesSatisfied: true,
+      requiredDeliverablePaths: ["eval.scm"],
+      consecutiveNoProgressTurns: 0,
+    }), EMPTY_TRACE_READER);
+    expect(validate).toMatchObject({
+      phase: "validate",
+      requireAffirmativeValidationEvidence: true,
+      requireRequestedDeliverables: true,
+      rejectIncompleteCompletion: true,
+    });
+  });
+
+  test("v6 keeps an existing draft in work until affirmative validation completes", () => {
+    const policy = new WorkspaceProgressOrchestrationPolicy(v6Config());
+    const work = policy.decide(policyContext({
+      workspaceDiffersFromBaseline: true,
+      requiredDeliverablesSatisfied: true,
+      requiredDeliverablePaths: ["eval.scm"],
+      affirmativeValidationCompleted: false,
+      consecutiveNoProgressTurns: 7,
+      tools: [
+        { name: "bash", progressRole: "possible_workspace_write" },
+        { name: "write_file", progressRole: "direct_workspace_write" },
+      ],
+    }), EMPTY_TRACE_READER);
+    expect(work).toMatchObject({
+      phase: "work",
+      toolMode: "auto",
+      requireAffirmativeValidationEvidence: true,
+      completionRequiresAffirmativeValidation: true,
+      rejectTextCompletion: true,
+    });
+    expect(work.control).toContain("existence alone does not mean it is complete");
+
+    const complete = policy.decide(policyContext({
+      workspaceDiffersFromBaseline: true,
+      requiredDeliverablesSatisfied: true,
+      requiredDeliverablePaths: ["eval.scm"],
+      affirmativeValidationCompleted: true,
+      tools: [
+        { name: "bash", progressRole: "possible_workspace_write" },
+        { name: "write_file", progressRole: "direct_workspace_write" },
+      ],
+    }), EMPTY_TRACE_READER);
+    expect(complete).toMatchObject({
+      phase: "final_response",
+      toolMode: "none",
+      requireAffirmativeValidationEvidence: false,
+      rejectIncompleteCompletion: true,
+      rejectTextCompletion: false,
+    });
+  });
+
+  test("v7 records command-position validation semantics", () => {
+    const decision = new WorkspaceProgressOrchestrationPolicy(v7Config()).decide(policyContext({
+      workspaceDiffersFromBaseline: true,
+      requiredDeliverablesSatisfied: true,
+      requiredDeliverablePaths: ["eval.scm"],
+      affirmativeValidationCompleted: false,
+      tools: [{ name: "bash", progressRole: "possible_workspace_write" }],
+    }), EMPTY_TRACE_READER);
+    expect(decision).toMatchObject({
+      phase: "work",
+      requireCommandPositionValidationEvidence: true,
+    });
+  });
+
+  test("v8 constrains missing explicit paths without exhausting legacy interventions", () => {
+    const decision = new WorkspaceProgressOrchestrationPolicy(v8Config()).decide(policyContext({
+      workspaceDiffersFromBaseline: true,
+      requiredDeliverablesSatisfied: false,
+      requiredDeliverablePaths: ["eval.scm"],
+      finalizationInterventions: 99,
+    }), EMPTY_TRACE_READER);
+    expect(decision).toMatchObject({
+      action: "continue",
+      toolChoice: { name: "write_file" },
+      constrainRequestedDeliverablePaths: ["eval.scm"],
+      requireCommandPositionValidationEvidence: true,
+    });
+  });
+
+  test("v9 forces a requested-path redraft after bounded post-draft exploration", () => {
+    const decision = new WorkspaceProgressOrchestrationPolicy(v9Config()).decide(policyContext({
+      workspaceDiffersFromBaseline: true,
+      requiredDeliverablesSatisfied: true,
+      requiredDeliverablePaths: ["eval.scm"],
+      affirmativeValidationCompleted: false,
+      consecutiveNoProgressTurns: 6,
+      tools: [
+        { name: "bash", progressRole: "possible_workspace_write" },
+        { name: "write_file", progressRole: "direct_workspace_write" },
+      ],
+    }), EMPTY_TRACE_READER);
+    expect(decision).toMatchObject({
+      action: "continue",
+      phase: "draft_required",
+      reason: "no_progress",
+      toolChoice: { name: "write_file" },
+      toolMode: "direct_write_required",
+      offeredToolNames: ["write_file"],
+      constrainRequestedDeliverablePaths: ["eval.scm"],
+      requireAffirmativeValidationEvidence: false,
+    });
+    expect(decision.control).toContain("POST-DRAFT UPDATE REQUIRED");
+  });
+
+  test("v10 marks material requested-deliverable progress as required", () => {
+    const decision = new WorkspaceProgressOrchestrationPolicy(v10Config()).decide(policyContext({
+      requiredDeliverablesSatisfied: true,
+      requiredDeliverablePaths: ["eval.scm"],
+    }), EMPTY_TRACE_READER);
+    expect(decision.requireMaterialRequestedDeliverableProgress).toBe(true);
+  });
+
+  test("v11 alternates periodic requested-path pressure with bounded work windows", () => {
+    const policy = new WorkspaceProgressOrchestrationPolicy(v11Config());
+    const context = {
+      requiredDeliverablesSatisfied: true,
+      requiredDeliverablePaths: ["eval.scm"],
+      affirmativeValidationCompleted: false,
+      tools: [
+        { name: "bash", progressRole: "possible_workspace_write" as const },
+        { name: "write_file", progressRole: "direct_workspace_write" as const },
+      ],
+    } as const;
+    const pressure = policy.decide(policyContext({
+      ...context,
+      maxTurns: 128,
+      consecutiveNoProgressTurns: 6,
+    }), EMPTY_TRACE_READER);
+    expect(pressure).toMatchObject({
+      phase: "draft_required",
+      toolChoice: { name: "write_file" },
+      requireMaterialRequestedDeliverableProgress: true,
+    });
+    const work = policy.decide(policyContext({
+      ...context,
+      maxTurns: 128,
+      consecutiveNoProgressTurns: 7,
+    }), EMPTY_TRACE_READER);
+    expect(work).toMatchObject({
+      phase: "work",
+      requireMaterialRequestedDeliverableProgress: true,
+    });
+    expect(work.control).toContain("required again in 5 turn(s)");
+    const nextPressure = policy.decide(policyContext({
+      ...context,
+      maxTurns: 128,
+      consecutiveNoProgressTurns: 12,
+    }), EMPTY_TRACE_READER);
+    expect(nextPressure.phase).toBe("draft_required");
   });
 });
 
@@ -1477,6 +1804,898 @@ describe("workspace-progress orchestration", () => {
       { stopReason: EMPTY_COMPLETION_RETRY_STOP_REASON, retriesUsed: 1 },
       { stopReason: EMPTY_COMPLETION_RESPONSE_STOP_REASON, retriesUsed: 1 },
     ]);
+  });
+
+  test("v4 rejects print-only validation and re-enables a bounded correction after unresolved completion", async () => {
+    const dataDirectory = await temporaryDirectory("gapmeter-v4-evidence-data-");
+    const replayDataDirectory = await temporaryDirectory("gapmeter-v4-evidence-replay-");
+    const workspace = await temporaryDirectory("gapmeter-v4-evidence-workspace-");
+    const requests: ChatRequest[] = [];
+    let engineCalls = 0;
+    let liveToolCalls = 0;
+    const engine: Engine = {
+      id: "v4-evidence-script",
+      model: "v4-evidence-script-1",
+      async chat(request): Promise<ChatResponse> {
+        requests.push(structuredClone(request));
+        engineCalls += 1;
+        if (engineCalls === 1 || engineCalls === 3 || engineCalls === 7) {
+          return {
+            toolCalls: [{
+              name: "write_file",
+              argsJson: JSON.stringify({
+                path: "answer.txt",
+                content: engineCalls === 1 ? "draft\n" : engineCalls === 3 ? "corrected once\n" : "final correction\n",
+              }),
+              callId: `write-${engineCalls}`,
+            }],
+            usage: { inputTokens: 10, outputTokens: 3 },
+            stopReason: "tool_use",
+            raw: { turn: engineCalls },
+          };
+        }
+        if (engineCalls === 2) {
+          return {
+            toolCalls: [{
+              name: "bash",
+              argsJson: JSON.stringify({
+                command: "python3 - <<'PY'\nexpected = 'correct'\ngot = 'wrong'\nprint(f'✗ Expected: {expected}, Got: {got}')\nPY",
+              }),
+              callId: "print-only-validation",
+            }],
+            usage: { inputTokens: 10, outputTokens: 3 },
+            stopReason: "tool_use",
+            raw: { turn: engineCalls },
+          };
+        }
+        if (engineCalls === 4 || engineCalls === 8) {
+          return {
+            toolCalls: [{
+              name: "bash",
+              argsJson: JSON.stringify({ command: "python3 -c \"assert True\"" }),
+              callId: `assert-validation-${engineCalls}`,
+            }],
+            usage: { inputTokens: 10, outputTokens: 3 },
+            stopReason: "tool_use",
+            raw: { turn: engineCalls },
+          };
+        }
+        if (engineCalls === 5) {
+          return {
+            text: "Ready to report.",
+            usage: { inputTokens: 10, outputTokens: 3 },
+            stopReason: "end_turn",
+            raw: { turn: engineCalls },
+          };
+        }
+        if (engineCalls === 6) {
+          return {
+            text: "I still need to fix one issue. Let me fix it.",
+            usage: { inputTokens: 10, outputTokens: 5 },
+            stopReason: "end_turn",
+            raw: { turn: engineCalls },
+          };
+        }
+        return {
+          text: "Completed and validated answer.txt.",
+          usage: { inputTokens: 10, outputTokens: 4 },
+          stopReason: "end_turn",
+          raw: { turn: engineCalls },
+        };
+      },
+    };
+    const bashTool = defineTool({
+      name: "bash",
+      description: "Run a validation command.",
+      sideEffect: "none",
+      progressRole: "none",
+      inputSchema: z.object({ command: z.string() }).strict(),
+      execute: async (input) => {
+        liveToolCalls += 1;
+        return {
+          output: input.command.includes("Expected")
+            ? "exit_code: 0\nstdout:\n✗ Expected: correct, Got: wrong\n"
+            : "exit_code: 0\nstdout:\nvalidation passed\n",
+        };
+      },
+    });
+    const writeTool = defineTool({
+      name: "write_file",
+      description: "Write a persistent workspace file.",
+      sideEffect: "workspace",
+      progressRole: "direct_workspace_write",
+      inputSchema: z.object({ path: z.string(), content: z.string() }).strict(),
+      execute: async (input, context) => {
+        liveToolCalls += 1;
+        await writeFile(join(context.workspace, input.path), input.content, "utf8");
+        return { output: `Wrote ${input.path}` };
+      },
+    });
+    const orchestration = v4Config();
+    const session = await RunSession.create({
+      dataDirectory,
+      instruction: "Create and validate answer.txt.",
+      engine: engine.id,
+      model: engine.model,
+      workspace,
+      resolvedConfig: {
+        params: { maxTokens: 1_000 },
+        limits: { maxTurns: 10 },
+        orchestration,
+      },
+    });
+
+    const run = await new AgentRunner({
+      session,
+      engine,
+      tools: [bashTool, writeTool],
+      workspace,
+      system: "Create and validate the requested workspace deliverable.",
+      instruction: "Create and validate answer.txt.",
+      params: { maxTokens: 1_000 },
+      maxTurns: 10,
+      orchestration,
+    }).run();
+
+    expect(run).toEqual({
+      runId: session.id,
+      status: "completed",
+      turns: 9,
+      text: "Completed and validated answer.txt.",
+    });
+    expect(engineCalls).toBe(9);
+    expect(liveToolCalls).toBe(6);
+    expect(await readFile(join(workspace, "answer.txt"), "utf8")).toBe("final correction\n");
+    expect(requests[2]?.params).toMatchObject({ toolChoice: "required" });
+    expect(JSON.stringify(requests[2]?.messages)).toContain("✗ Expected: correct, Got: wrong");
+    expect(requests[6]?.params).toMatchObject({ toolChoice: "required" });
+    expect(JSON.stringify(requests[6]?.messages)).toContain(UNRESOLVED_COMPLETION_RESPONSE_FEEDBACK);
+
+    const events = await readTraceFile(session.writer.path);
+    const modelRequests = events.filter(
+      (event): event is KernelEvent<EventPayload<"model.request">> => event.type === "model.request",
+    );
+    expect(modelRequests.map((event) => event.payload.orchestration?.phase)).toEqual([
+      "work",
+      "validate",
+      "validate",
+      "validate",
+      "finalize",
+      "final_response",
+      "validate",
+      "validate",
+      "final_response",
+    ]);
+    expect(turnEnds(events).map((event) => event.stopReason)).toEqual([
+      "tool_use",
+      "tool_use",
+      "tool_use",
+      "tool_use",
+      FINAL_RESPONSE_RESERVED_STOP_REASON,
+      UNRESOLVED_COMPLETION_RESPONSE_STOP_REASON,
+      "tool_use",
+      "tool_use",
+      "end_turn",
+    ]);
+    expect(turnEnds(events)[1]).toMatchObject({
+      validationEvidenceRejected: true,
+      consecutiveValidationFailureTurns: 1,
+      consecutiveNoProgressTurns: 0,
+    });
+    expect(turnEnds(events)[5]).toMatchObject({
+      consecutiveValidationFailureTurns: 1,
+    });
+
+    const replay = await replayDeterministically({
+      sourceTracePath: session.writer.path,
+      targetDataDirectory: replayDataDirectory,
+      tools: [bashTool, writeTool],
+    });
+    expect(replay.run).toMatchObject({
+      status: run.status,
+      turns: run.turns,
+      text: run.text,
+    });
+    expect(engineCalls).toBe(9);
+    expect(liveToolCalls).toBe(6);
+    expect((await readTraceFile(replay.tracePath)).map(semanticEvent)).toEqual(events.map(semanticEvent));
+  });
+
+  test("v5 requires the requested path, affirmative validation, and an actual completion response", async () => {
+    const dataDirectory = await temporaryDirectory("gapmeter-v5-deliverable-data-");
+    const replayDataDirectory = await temporaryDirectory("gapmeter-v5-deliverable-replay-");
+    const workspace = await temporaryDirectory("gapmeter-v5-deliverable-workspace-");
+    const requests: ChatRequest[] = [];
+    let engineCalls = 0;
+    let liveToolCalls = 0;
+    const engine: Engine = {
+      id: "v5-deliverable-script",
+      model: "v5-deliverable-script-1",
+      async chat(request): Promise<ChatResponse> {
+        requests.push(structuredClone(request));
+        engineCalls += 1;
+        if (engineCalls === 1 || engineCalls === 3 || engineCalls === 4) {
+          const path = engineCalls === 1
+            ? "check_interp.sh"
+            : engineCalls === 3
+              ? "notes.txt"
+              : "eval.scm";
+          return {
+            toolCalls: [{
+              name: "write_file",
+              argsJson: JSON.stringify({ path, content: `${path}\n` }),
+              callId: `write-${engineCalls}`,
+            }],
+            usage: { inputTokens: 10, outputTokens: 3 },
+            stopReason: "tool_use",
+            raw: { turn: engineCalls },
+          };
+        }
+        if (engineCalls === 2 || engineCalls === 5) {
+          return {
+            toolCalls: [{
+              name: "read_file",
+              argsJson: JSON.stringify({ path: engineCalls === 2 ? "interp.py" : "eval.scm" }),
+              callId: `read-${engineCalls}`,
+            }],
+            usage: { inputTokens: 10, outputTokens: 3 },
+            stopReason: "tool_use",
+            raw: { turn: engineCalls },
+          };
+        }
+        if (engineCalls === 6 || engineCalls === 9) {
+          return {
+            toolCalls: [{
+              name: "bash",
+              argsJson: JSON.stringify({
+                command: "python3 -c \"from pathlib import Path; assert Path('eval.scm').is_file()\"",
+              }),
+              callId: `assert-${engineCalls}`,
+            }],
+            usage: { inputTokens: 10, outputTokens: 3 },
+            stopReason: "tool_use",
+            raw: { turn: engineCalls },
+          };
+        }
+        if (engineCalls === 7) {
+          return {
+            text: "Ready to report.",
+            usage: { inputTokens: 10, outputTokens: 3 },
+            stopReason: "end_turn",
+            raw: { turn: engineCalls },
+          };
+        }
+        if (engineCalls === 8) {
+          return {
+            text: "Good! Now let me look at a test file to understand the language better.",
+            usage: { inputTokens: 10, outputTokens: 5 },
+            stopReason: "end_turn",
+            raw: { turn: engineCalls },
+          };
+        }
+        return {
+          text: "Created and validated eval.scm.",
+          usage: { inputTokens: 10, outputTokens: 4 },
+          stopReason: "end_turn",
+          raw: { turn: engineCalls },
+        };
+      },
+    };
+    const writeTool = defineTool({
+      name: "write_file",
+      description: "Write a persistent workspace file.",
+      sideEffect: "workspace",
+      progressRole: "direct_workspace_write",
+      inputSchema: z.object({ path: z.string(), content: z.string() }).strict(),
+      execute: async (input, context) => {
+        liveToolCalls += 1;
+        await writeFile(join(context.workspace, input.path), input.content, "utf8");
+        return { output: `Wrote ${input.path}` };
+      },
+    });
+    const readTool = defineTool({
+      name: "read_file",
+      description: "Read a workspace file.",
+      sideEffect: "none",
+      progressRole: "none",
+      inputSchema: z.object({ path: z.string() }).strict(),
+      execute: async (input, context) => {
+        liveToolCalls += 1;
+        return {
+          output: input.path === "eval.scm"
+            ? await readFile(join(context.workspace, input.path), "utf8")
+            : "interpreter source",
+        };
+      },
+    });
+    const bashTool = defineTool({
+      name: "bash",
+      description: "Run a validation command.",
+      sideEffect: "none",
+      progressRole: "none",
+      inputSchema: z.object({ command: z.string() }).strict(),
+      execute: async () => {
+        liveToolCalls += 1;
+        return { output: "exit_code: 0\nstdout:\nvalidation passed\n" };
+      },
+    });
+    const orchestration = v5Config();
+    const instruction = "Write a file eval.scm that implements and validates the requested evaluator.";
+    const session = await RunSession.create({
+      dataDirectory,
+      instruction,
+      engine: engine.id,
+      model: engine.model,
+      workspace,
+      resolvedConfig: {
+        params: { maxTokens: 1_000 },
+        limits: { maxTurns: 10 },
+        orchestration,
+      },
+    });
+    const tools = [bashTool, readTool, writeTool];
+    const run = await new AgentRunner({
+      session,
+      engine,
+      tools,
+      workspace,
+      system: "Create and validate the requested workspace deliverable.",
+      instruction,
+      params: { maxTokens: 1_000 },
+      maxTurns: 10,
+      orchestration,
+    }).run();
+
+    expect(run).toEqual({
+      runId: session.id,
+      status: "completed",
+      turns: 10,
+      text: "Created and validated eval.scm.",
+    });
+    expect(engineCalls).toBe(10);
+    expect(liveToolCalls).toBe(7);
+    expect(await readFile(join(workspace, "eval.scm"), "utf8")).toBe("eval.scm\n");
+    expect(requests[2]?.params).toMatchObject({ toolChoice: { name: "write_file" } });
+    expect(requests[3]?.params).toMatchObject({ toolChoice: { name: "write_file" } });
+    expect(JSON.stringify(requests[3]?.messages)).toContain("Detected paths: eval.scm");
+    expect(JSON.stringify(requests[8]?.messages)).toContain(UNRESOLVED_COMPLETION_RESPONSE_FEEDBACK);
+
+    const events = await readTraceFile(session.writer.path);
+    const modelRequests = events.filter(
+      (event): event is KernelEvent<EventPayload<"model.request">> => event.type === "model.request",
+    );
+    expect(modelRequests.map((event) => event.payload.orchestration?.phase)).toEqual([
+      "work",
+      "work",
+      "draft_required",
+      "finalize",
+      "validate",
+      "validate",
+      "finalize",
+      "final_response",
+      "validate",
+      "final_response",
+    ]);
+    expect(turnEnds(events)[2]).toMatchObject({
+      requiredDeliverablesSatisfied: false,
+      satisfiedDeliverablePaths: [],
+    });
+    expect(turnEnds(events)[3]).toMatchObject({
+      requiredDeliverablesSatisfied: true,
+      satisfiedDeliverablePaths: ["eval.scm"],
+    });
+    expect(turnEnds(events)[4]).toMatchObject({
+      validationEvidenceRejected: true,
+      consecutiveValidationFailureTurns: 1,
+    });
+    expect(turnEnds(events)[7]?.stopReason).toBe(UNRESOLVED_COMPLETION_RESPONSE_STOP_REASON);
+
+    const replay = await replayDeterministically({
+      sourceTracePath: session.writer.path,
+      targetDataDirectory: replayDataDirectory,
+      tools,
+    });
+    expect(replay.run).toMatchObject({
+      status: run.status,
+      turns: run.turns,
+      text: run.text,
+    });
+    expect(engineCalls).toBe(10);
+    expect(liveToolCalls).toBe(7);
+    expect((await readTraceFile(replay.tracePath)).map(semanticEvent)).toEqual(events.map(semanticEvent));
+  });
+
+  test("v7 ignores validation keywords in embedded data and completes after a real assertion", async () => {
+    const dataDirectory = await temporaryDirectory("gapmeter-v6-verified-data-");
+    const replayDataDirectory = await temporaryDirectory("gapmeter-v6-verified-replay-");
+    const workspace = await temporaryDirectory("gapmeter-v6-verified-workspace-");
+    let engineCalls = 0;
+    let liveToolCalls = 0;
+    const engine: Engine = {
+      id: "v6-verified-script",
+      model: "v6-verified-script-1",
+      async chat(): Promise<ChatResponse> {
+        engineCalls += 1;
+        if (engineCalls === 1) {
+          return {
+            toolCalls: [{
+              name: "write_file",
+              argsJson: JSON.stringify({ path: "eval.scm", content: "; draft\n" }),
+              callId: "write-draft",
+            }],
+            usage: { inputTokens: 10, outputTokens: 3 },
+            stopReason: "tool_use",
+            raw: { turn: engineCalls },
+          };
+        }
+        if (engineCalls === 2 || engineCalls === 3) {
+          return {
+            toolCalls: [{
+              name: "read_file",
+              argsJson: JSON.stringify({ path: "interp.py" }),
+              callId: `read-${engineCalls}`,
+            }],
+            usage: { inputTokens: 10, outputTokens: 3 },
+            stopReason: "tool_use",
+            raw: { turn: engineCalls },
+          };
+        }
+        if (engineCalls === 4 || engineCalls === 5) {
+          return {
+            toolCalls: [{
+              name: "bash",
+              argsJson: JSON.stringify({
+                command: engineCalls === 4
+                  ? "python3 - <<'PY'\nprint('diff at item 1')\nPY"
+                  : "python3 -c \"from pathlib import Path; assert Path('eval.scm').is_file()\"",
+              }),
+              callId: engineCalls === 4 ? "diagnostic" : "validate",
+            }],
+            usage: { inputTokens: 10, outputTokens: 3 },
+            stopReason: "tool_use",
+            raw: { turn: engineCalls },
+          };
+        }
+        return {
+          text: "Created and validated eval.scm.",
+          usage: { inputTokens: 10, outputTokens: 4 },
+          stopReason: "end_turn",
+          raw: { turn: engineCalls },
+        };
+      },
+    };
+    const writeTool = defineTool({
+      name: "write_file",
+      description: "Write a persistent workspace file.",
+      sideEffect: "workspace",
+      progressRole: "direct_workspace_write",
+      inputSchema: z.object({ path: z.string(), content: z.string() }).strict(),
+      execute: async (input, context) => {
+        liveToolCalls += 1;
+        await writeFile(join(context.workspace, input.path), input.content, "utf8");
+        return { output: `Wrote ${input.path}` };
+      },
+    });
+    const readTool = defineTool({
+      name: "read_file",
+      description: "Read source.",
+      sideEffect: "none",
+      progressRole: "none",
+      inputSchema: z.object({ path: z.string() }).strict(),
+      execute: async () => {
+        liveToolCalls += 1;
+        return { output: "interpreter source" };
+      },
+    });
+    const bashTool = defineTool({
+      name: "bash",
+      description: "Validate.",
+      sideEffect: "none",
+      progressRole: "none",
+      inputSchema: z.object({ command: z.string() }).strict(),
+      execute: async () => {
+        liveToolCalls += 1;
+        return { output: "exit_code: 0\nstdout:\nvalidation passed\n" };
+      },
+    });
+    const orchestration = v7Config();
+    const instruction = "Write a file eval.scm that implements the requested evaluator.";
+    const session = await RunSession.create({
+      dataDirectory,
+      instruction,
+      engine: engine.id,
+      model: engine.model,
+      workspace,
+      resolvedConfig: {
+        params: { maxTokens: 1_000 },
+        limits: { maxTurns: 8 },
+        orchestration,
+      },
+    });
+    const tools = [bashTool, readTool, writeTool];
+    const run = await new AgentRunner({
+      session,
+      engine,
+      tools,
+      workspace,
+      system: "Create and validate the requested workspace deliverable.",
+      instruction,
+      params: { maxTokens: 1_000 },
+      maxTurns: 8,
+      orchestration,
+    }).run();
+
+    expect(run).toMatchObject({ status: "completed", turns: 6, text: "Created and validated eval.scm." });
+    expect(engineCalls).toBe(6);
+    expect(liveToolCalls).toBe(5);
+    const events = await readTraceFile(session.writer.path);
+    const requests = events.filter(
+      (event): event is KernelEvent<EventPayload<"model.request">> => event.type === "model.request",
+    );
+    expect(requests.map((event) => event.payload.orchestration?.phase)).toEqual([
+      "work",
+      "work",
+      "work",
+      "work",
+      "work",
+      "final_response",
+    ]);
+    expect(turnEnds(events)[3]).toMatchObject({
+      affirmativeValidationCompleted: false,
+      consecutiveValidationFailureTurns: 0,
+    });
+    expect(turnEnds(events)[4]).toMatchObject({ affirmativeValidationCompleted: true });
+
+    const replay = await replayDeterministically({
+      sourceTracePath: session.writer.path,
+      targetDataDirectory: replayDataDirectory,
+      tools,
+    });
+    expect(replay.run).toMatchObject({ status: run.status, turns: run.turns, text: run.text });
+    expect(engineCalls).toBe(6);
+    expect(liveToolCalls).toBe(5);
+    expect((await readTraceFile(replay.tracePath)).map(semanticEvent)).toEqual(events.map(semanticEvent));
+  });
+
+  test("v13 requires a real tree change before material requested-path content resets no-progress", async () => {
+    const dataDirectory = await temporaryDirectory("gapmeter-v13-material-data-");
+    const replayDataDirectory = await temporaryDirectory("gapmeter-v13-material-replay-");
+    const workspace = await temporaryDirectory("gapmeter-v13-material-workspace-");
+    await initializeGitRepository(workspace);
+    const requests: ChatRequest[] = [];
+    let engineCalls = 0;
+    let liveToolCalls = 0;
+    const engine: Engine = {
+      id: "v13-material-script",
+      model: "v13-material-script-1",
+      async chat(request): Promise<ChatResponse> {
+        requests.push(structuredClone(request));
+        engineCalls += 1;
+        if ([1, 7, 14, 15].includes(engineCalls)) {
+          const content = engineCalls === 1
+            ? ";;; eval.scm - placeholder, still gathering requirements before writing real evaluator\n"
+            : engineCalls === 7 || engineCalls === 14
+              ? "; eval.scm - draft placeholder\n(display \"placeholder\")\n(newline)\n"
+              : "(display \"implemented\")\n";
+          return {
+            toolCalls: [{
+              name: "write_file",
+              argsJson: JSON.stringify({ path: "eval.scm", content }),
+              callId: `write-${engineCalls}`,
+            }],
+            usage: { inputTokens: 10, outputTokens: 3 },
+            stopReason: "tool_use",
+            raw: { turn: engineCalls },
+          };
+        }
+        if (
+          (engineCalls >= 2 && engineCalls <= 6)
+          || (engineCalls >= 8 && engineCalls <= 13)
+        ) {
+          return {
+            toolCalls: [{
+              name: "read_file",
+              argsJson: JSON.stringify({ path: "interp.py" }),
+              callId: `read-${engineCalls}`,
+            }],
+            usage: { inputTokens: 10, outputTokens: 3 },
+            stopReason: "tool_use",
+            raw: { turn: engineCalls },
+          };
+        }
+        if (engineCalls === 16) {
+          return {
+            toolCalls: [{
+              name: "bash",
+              argsJson: JSON.stringify({
+                command: "python3 -c \"from pathlib import Path; assert 'implemented' in Path('eval.scm').read_text()\"",
+              }),
+              callId: "validate",
+            }],
+            usage: { inputTokens: 10, outputTokens: 3 },
+            stopReason: "tool_use",
+            raw: { turn: engineCalls },
+          };
+        }
+        return {
+          text: "Created and validated eval.scm.",
+          usage: { inputTokens: 10, outputTokens: 4 },
+          stopReason: "end_turn",
+          raw: { turn: engineCalls },
+        };
+      },
+    };
+    const writeTool = defineTool({
+      name: "write_file",
+      description: "Write a persistent workspace file.",
+      sideEffect: "workspace",
+      progressRole: "direct_workspace_write",
+      inputSchema: z.object({ path: z.string(), content: z.string() }).strict(),
+      execute: async (input, context) => {
+        liveToolCalls += 1;
+        await writeFile(join(context.workspace, input.path), input.content, "utf8");
+        return { output: `Wrote ${input.path}` };
+      },
+    });
+    const readTool = defineTool({
+      name: "read_file",
+      description: "Read source.",
+      sideEffect: "none",
+      progressRole: "none",
+      inputSchema: z.object({ path: z.string() }).strict(),
+      execute: async () => {
+        liveToolCalls += 1;
+        return { output: "interpreter source" };
+      },
+    });
+    const bashTool = defineTool({
+      name: "bash",
+      description: "Validate.",
+      sideEffect: "none",
+      progressRole: "none",
+      inputSchema: z.object({ command: z.string() }).strict(),
+      execute: async () => {
+        liveToolCalls += 1;
+        return { output: "exit_code: 0\nstdout:\nvalidation passed\n" };
+      },
+    });
+    const orchestration = v13Config();
+    const instruction = "Write a file eval.scm that implements the requested evaluator.";
+    const session = await RunSession.create({
+      dataDirectory,
+      instruction,
+      engine: engine.id,
+      model: engine.model,
+      workspace,
+      resolvedConfig: {
+        params: { maxTokens: 1_000 },
+        limits: { maxTurns: 20 },
+        orchestration,
+      },
+    });
+    const tools = [bashTool, readTool, writeTool];
+    const checkpointManager = new GitCheckpointManager({
+      workspace,
+      runId: session.id,
+      dataDirectory,
+    });
+    const run = await new AgentRunner({
+      session,
+      engine,
+      tools,
+      workspace,
+      system: "Create and validate the requested workspace deliverable.",
+      instruction,
+      params: { maxTokens: 1_000 },
+      maxTurns: 20,
+      orchestration,
+      checkpointManager,
+    }).run();
+
+    expect(run).toMatchObject({ status: "completed", turns: 17, text: "Created and validated eval.scm." });
+    expect(engineCalls).toBe(17);
+    expect(liveToolCalls).toBe(16);
+    expect(await readFile(join(workspace, "eval.scm"), "utf8")).toBe("(display \"implemented\")\n");
+    expect(requests[6]?.tools.map((tool) => tool.name)).toEqual(["write_file"]);
+    expect(requests[13]?.tools.map((tool) => tool.name)).toEqual(["write_file"]);
+    expect(requests[14]?.tools.map((tool) => tool.name)).toEqual(["bash", "read_file", "write_file"]);
+    expect(requests[6]?.params.toolChoice).toEqual({ name: "write_file" });
+    expect(requests[13]?.params.toolChoice).toEqual({ name: "write_file" });
+    expect(requests[14]?.params.toolChoice).toBeUndefined();
+
+    const events = await readTraceFile(session.writer.path);
+    const ends = turnEnds(events);
+    expect(ends.slice(0, 15).map((event) => event.consecutiveNoProgressTurns)).toEqual([
+      1, 2, 3, 4, 5, 6, 0, 1, 2, 3, 4, 5, 6, 7, 0,
+    ]);
+    const modelRequests = events.filter(
+      (event): event is KernelEvent<EventPayload<"model.request">> => event.type === "model.request",
+    );
+    expect([modelRequests[6], modelRequests[13], modelRequests[14]].map(
+      (event) => event?.payload.orchestration?.phase,
+    )).toEqual([
+      "draft_required",
+      "draft_required",
+      "work",
+    ]);
+
+    const replay = await replayDeterministically({
+      sourceTracePath: session.writer.path,
+      targetDataDirectory: replayDataDirectory,
+      tools,
+    });
+    expect(replay.run).toMatchObject({ status: run.status, turns: run.turns, text: run.text });
+    expect(engineCalls).toBe(17);
+    expect(liveToolCalls).toBe(16);
+    expect((await readTraceFile(replay.tracePath)).map(semanticEvent)).toEqual(events.map(semanticEvent));
+  });
+
+  test("v14 rejects a forced comment-only overwrite and preserves the requested deliverable", async () => {
+    const dataDirectory = await temporaryDirectory("gapmeter-v14-guard-data-");
+    const replayDataDirectory = await temporaryDirectory("gapmeter-v14-guard-replay-");
+    const workspace = await temporaryDirectory("gapmeter-v14-guard-workspace-");
+    await initializeGitRepository(workspace);
+    const requests: ChatRequest[] = [];
+    let engineCalls = 0;
+    let liveToolCalls = 0;
+    const engine: Engine = {
+      id: "v14-guard-script",
+      model: "v14-guard-script-1",
+      async chat(request): Promise<ChatResponse> {
+        requests.push(structuredClone(request));
+        engineCalls += 1;
+        if (engineCalls === 1 || engineCalls === 7 || engineCalls === 13) {
+          const content = engineCalls === 1
+            ? "; initial placeholder while the implementation is investigated\n"
+            : engineCalls === 7
+              ? "; scratch: tokenizer investigation is still in progress\n"
+              : "(display \"implemented\")\n";
+          return {
+            toolCalls: [{
+              name: "write_file",
+              argsJson: JSON.stringify({ path: "eval.scm", content }),
+              callId: `write-${engineCalls}`,
+            }],
+            usage: { inputTokens: 10, outputTokens: 3 },
+            stopReason: "tool_use",
+            raw: { turn: engineCalls },
+          };
+        }
+        if (
+          (engineCalls >= 2 && engineCalls <= 6)
+          || (engineCalls >= 8 && engineCalls <= 12)
+        ) {
+          return {
+            toolCalls: [{
+              name: "read_file",
+              argsJson: JSON.stringify({ path: "interp.py" }),
+              callId: `read-${engineCalls}`,
+            }],
+            usage: { inputTokens: 10, outputTokens: 3 },
+            stopReason: "tool_use",
+            raw: { turn: engineCalls },
+          };
+        }
+        if (engineCalls === 14) {
+          return {
+            toolCalls: [{
+              name: "bash",
+              argsJson: JSON.stringify({
+                command: "python3 -c \"from pathlib import Path; assert 'implemented' in Path('eval.scm').read_text()\"",
+              }),
+              callId: "validate",
+            }],
+            usage: { inputTokens: 10, outputTokens: 3 },
+            stopReason: "tool_use",
+            raw: { turn: engineCalls },
+          };
+        }
+        return {
+          text: "Created and validated eval.scm.",
+          usage: { inputTokens: 10, outputTokens: 4 },
+          stopReason: "end_turn",
+          raw: { turn: engineCalls },
+        };
+      },
+    };
+    const writeTool = defineTool({
+      name: "write_file",
+      description: "Write a persistent workspace file.",
+      sideEffect: "workspace",
+      progressRole: "direct_workspace_write",
+      inputSchema: z.object({ path: z.string(), content: z.string() }).strict(),
+      execute: async (input, context) => {
+        liveToolCalls += 1;
+        await writeFile(join(context.workspace, input.path), input.content, "utf8");
+        return { output: `Wrote ${input.path}` };
+      },
+    });
+    const readTool = defineTool({
+      name: "read_file",
+      description: "Read source.",
+      sideEffect: "none",
+      progressRole: "none",
+      inputSchema: z.object({ path: z.string() }).strict(),
+      execute: async () => {
+        liveToolCalls += 1;
+        return { output: "interpreter source" };
+      },
+    });
+    const bashTool = defineTool({
+      name: "bash",
+      description: "Validate.",
+      sideEffect: "none",
+      progressRole: "none",
+      inputSchema: z.object({ command: z.string() }).strict(),
+      execute: async () => {
+        liveToolCalls += 1;
+        return { output: "exit_code: 0\nstdout:\nvalidation passed\n" };
+      },
+    });
+    const orchestration = v14Config();
+    const instruction = "Write a file eval.scm that implements the requested evaluator.";
+    const session = await RunSession.create({
+      dataDirectory,
+      instruction,
+      engine: engine.id,
+      model: engine.model,
+      workspace,
+      resolvedConfig: {
+        params: { maxTokens: 1_000 },
+        limits: { maxTurns: 18 },
+        orchestration,
+      },
+    });
+    const tools = [bashTool, readTool, writeTool];
+    const checkpointManager = new GitCheckpointManager({
+      workspace,
+      runId: session.id,
+      dataDirectory,
+    });
+    const run = await new AgentRunner({
+      session,
+      engine,
+      tools,
+      workspace,
+      system: "Create and validate the requested workspace deliverable.",
+      instruction,
+      params: { maxTokens: 1_000 },
+      maxTurns: 18,
+      orchestration,
+      checkpointManager,
+    }).run();
+
+    expect(run).toMatchObject({ status: "completed", turns: 15, text: "Created and validated eval.scm." });
+    expect(engineCalls).toBe(15);
+    expect(liveToolCalls).toBe(13);
+    expect(await readFile(join(workspace, "eval.scm"), "utf8")).toBe("(display \"implemented\")\n");
+    expect(requests[6]?.params.toolChoice).toEqual({ name: "write_file" });
+    expect(requests[12]?.params.toolChoice).toEqual({ name: "write_file" });
+    expect(JSON.stringify(requests[6]?.messages)).toContain("comment-only scratch note");
+
+    const events = await readTraceFile(session.writer.path);
+    const ends = turnEnds(events);
+    expect(ends.slice(0, 13).map((event) => event.consecutiveNoProgressTurns)).toEqual([
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 0,
+    ]);
+    expect(events).toContainEqual(expect.objectContaining({
+      type: "tool.error",
+      payload: expect.objectContaining({
+        callId: "write-7",
+        code: "NON_MATERIAL_REQUESTED_DELIVERABLE_WRITE",
+        failureClass: "semantic",
+      }),
+    }));
+
+    const replay = await replayDeterministically({
+      sourceTracePath: session.writer.path,
+      targetDataDirectory: replayDataDirectory,
+      tools,
+    });
+    expect(replay.run).toMatchObject({ status: run.status, turns: run.turns, text: run.text });
+    expect(engineCalls).toBe(15);
+    expect(liveToolCalls).toBe(13);
+    expect((await readTraceFile(replay.tracePath)).map(semanticEvent)).toEqual(events.map(semanticEvent));
   });
 
   test("v3 keeps a max-token final response terminal and never re-enables tools", async () => {

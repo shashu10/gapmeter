@@ -5,7 +5,18 @@ import {
   type AgentContextConfig,
 } from "./context-assembly.ts";
 import {
+  COMMENT_AWARE_V12_STRATEGY,
+  COMMAND_VALIDATION_V7_STRATEGY,
   LEGACY_WORKSPACE_PROGRESS_STRATEGY,
+  MATERIAL_DELIVERABLE_V10_STRATEGY,
+  PATH_CONSTRAINED_V8_STRATEGY,
+  PERIODIC_MATERIAL_V11_STRATEGY,
+  POST_DRAFT_REWRITE_V9_STRATEGY,
+  REQUESTED_DELIVERABLE_V5_STRATEGY,
+  TREE_VERIFIED_V13_STRATEGY,
+  VERIFIED_COMPLETION_V6_STRATEGY,
+  VALIDATION_EVIDENCE_V4_STRATEGY,
+  VALIDATION_RECOVERY_V3_STRATEGY,
   VALIDATION_FINALIZATION_V2_STRATEGY,
   WORKSPACE_PROGRESS_STRATEGY,
   type WorkspaceProgressConfig,
@@ -224,6 +235,17 @@ function recordedOrchestrationConfig(
   const value = recordValue(resolvedConfig.orchestration);
   return (
     value?.strategy === WORKSPACE_PROGRESS_STRATEGY
+    || value?.strategy === TREE_VERIFIED_V13_STRATEGY
+    || value?.strategy === COMMENT_AWARE_V12_STRATEGY
+    || value?.strategy === PERIODIC_MATERIAL_V11_STRATEGY
+    || value?.strategy === MATERIAL_DELIVERABLE_V10_STRATEGY
+    || value?.strategy === POST_DRAFT_REWRITE_V9_STRATEGY
+    || value?.strategy === PATH_CONSTRAINED_V8_STRATEGY
+    || value?.strategy === COMMAND_VALIDATION_V7_STRATEGY
+    || value?.strategy === VERIFIED_COMPLETION_V6_STRATEGY
+    || value?.strategy === REQUESTED_DELIVERABLE_V5_STRATEGY
+    || value?.strategy === VALIDATION_EVIDENCE_V4_STRATEGY
+    || value?.strategy === VALIDATION_RECOVERY_V3_STRATEGY
     || value?.strategy === VALIDATION_FINALIZATION_V2_STRATEGY
     || value?.strategy === LEGACY_WORKSPACE_PROGRESS_STRATEGY
   )

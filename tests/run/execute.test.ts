@@ -312,7 +312,7 @@ describe("executeLocalRun", () => {
         charsPerToken: 3.6,
       },
       orchestration: {
-        strategy: "git_tree_validation_recovery_finalization_v3",
+        strategy: "guarded_material_requested_path_progress_v14",
         completionRequiresWorkspaceChange: true,
         draftAfterNoProgressTurns: 2,
         draftAtUsdPct: 0.25,
@@ -370,7 +370,7 @@ describe("executeLocalRun", () => {
 
     const summary = await executeLocalRun(
       {
-        instruction: "Create deliverable.txt containing exactly: durable result",
+        instruction: "Create a file deliverable.txt containing exactly: durable result",
         workspace,
         profilesDirectory,
         dataDirectory,
@@ -434,6 +434,14 @@ describe("executeLocalRun", () => {
     expect(await readFile(join(workspace, "deliverable.txt"), "utf8")).toBe("durable result\n");
     expect(engine?.requests).toHaveLength(5);
     expect(engine?.requests[2]?.tools.map((tool) => tool.name)).toEqual(["write_file"]);
+    expect(engine?.requests[2]?.tools[0]?.inputSchema).toMatchObject({
+      properties: {
+        path: {
+          type: "string",
+          enum: ["deliverable.txt", "/app/deliverable.txt"],
+        },
+      },
+    });
     expect(engine?.requests[2]?.params).toEqual({
       maxTokens: 4096,
       temperature: 0,
@@ -464,6 +472,9 @@ describe("executeLocalRun", () => {
         workspaceDiffersFromBaseline: false,
         consecutiveNoProgressTurns: 1,
         consecutiveValidationFailureTurns: 0,
+        requiredDeliverablesSatisfied: false,
+        satisfiedDeliverablePaths: [],
+        affirmativeValidationCompleted: false,
         emptyCompletionRetriesUsed: 0,
         finalizationInterventions: 0,
       },
@@ -475,6 +486,9 @@ describe("executeLocalRun", () => {
         workspaceDiffersFromBaseline: false,
         consecutiveNoProgressTurns: 2,
         consecutiveValidationFailureTurns: 0,
+        requiredDeliverablesSatisfied: false,
+        satisfiedDeliverablePaths: [],
+        affirmativeValidationCompleted: false,
         emptyCompletionRetriesUsed: 0,
         finalizationInterventions: 0,
       },
@@ -486,6 +500,9 @@ describe("executeLocalRun", () => {
         workspaceDiffersFromBaseline: true,
         consecutiveNoProgressTurns: 0,
         consecutiveValidationFailureTurns: 0,
+        requiredDeliverablesSatisfied: true,
+        satisfiedDeliverablePaths: ["deliverable.txt"],
+        affirmativeValidationCompleted: false,
         emptyCompletionRetriesUsed: 0,
         finalizationInterventions: 0,
       },
@@ -497,6 +514,9 @@ describe("executeLocalRun", () => {
         workspaceDiffersFromBaseline: true,
         consecutiveNoProgressTurns: 2,
         consecutiveValidationFailureTurns: 0,
+        requiredDeliverablesSatisfied: true,
+        satisfiedDeliverablePaths: ["deliverable.txt"],
+        affirmativeValidationCompleted: false,
         emptyCompletionRetriesUsed: 0,
         finalizationInterventions: 0,
       },
@@ -508,6 +528,9 @@ describe("executeLocalRun", () => {
         workspaceDiffersFromBaseline: true,
         consecutiveNoProgressTurns: 2,
         consecutiveValidationFailureTurns: 0,
+        requiredDeliverablesSatisfied: true,
+        satisfiedDeliverablePaths: ["deliverable.txt"],
+        affirmativeValidationCompleted: false,
         emptyCompletionRetriesUsed: 0,
         finalizationInterventions: 0,
       },
