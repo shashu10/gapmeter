@@ -208,6 +208,36 @@ describe("bash containment-lite", () => {
     expect(result.output).toContain("(- 4 1)");
   });
 
+  test("treats multiline and oversized quoted interpreter source as data", async () => {
+    const multilineProgram = [
+      'python3 -c "',
+      "print('MULTILINE_CODE_OK')",
+      `# ${"x".repeat(300)}`,
+      '"',
+    ].join("\n");
+    const multiline = await executeBash(
+      BashInputSchema.parse({ command: multilineProgram }),
+      { workspace },
+    );
+    expect(multiline.output).toContain("MULTILINE_CODE_OK");
+
+    const oneLineProgram = `python3 -c "print('LONG_CODE_OK') # ${"y".repeat(300)}"`;
+    const oneLine = await executeBash(
+      BashInputSchema.parse({ command: oneLineProgram }),
+      { workspace },
+    );
+    expect(oneLine.output).toContain("LONG_CODE_OK");
+
+    await expectToolFailure(
+      executeBash(
+        BashInputSchema.parse({ command: `${multilineProgram}\nprintf x > ../outside/x` }),
+        { workspace },
+      ),
+      "BASH_PATH_DENIED",
+      "permission",
+    );
+  });
+
   test("tail-truncates combined output to 64 KiB", async () => {
     const result = await executeBash(BashInputSchema.parse({ command: "printf '%070000dTAIL' 0" }), { workspace });
     expect(Buffer.byteLength(result.output, "utf8")).toBeLessThanOrEqual(BASH_OUTPUT_CAP_BYTES);

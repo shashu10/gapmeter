@@ -37,6 +37,8 @@ export const BashInputSchema = z
 export type BashInput = z.output<typeof BashInputSchema>;
 
 const NETWORK_COMMANDS = new Set(["curl", "wget", "nc", "ncat", "netcat", "ssh", "scp", "sftp", "ftp", "telnet"]);
+const PORTABLE_PATH_MAX_BYTES = 4_096;
+const PORTABLE_NAME_MAX_BYTES = 255;
 
 interface CapturedTail {
   readonly bytes: Uint8Array;
@@ -259,6 +261,14 @@ function hasParentSegment(value: string): boolean {
   return /(?:^|[\\/])\.\.(?:[\\/]|$)/.test(value);
 }
 
+function isPlausibleExistingRelativePath(value: string): boolean {
+  if (/[\0\r\n]/u.test(value)) return false;
+  if (Buffer.byteLength(value, "utf8") > PORTABLE_PATH_MAX_BYTES) return false;
+  return value.split(/[\\/]/u).every(
+    (component) => Buffer.byteLength(component, "utf8") <= PORTABLE_NAME_MAX_BYTES,
+  );
+}
+
 /**
  * Reject shell inputs that can be identified as obvious workspace escapes.
  *
@@ -313,6 +323,10 @@ export async function validateBashCommand(command: string, jail: WorkspaceJail, 
         && !value.includes("*")
         && !value.includes("?")
         && !value.startsWith("/")
+        // Quoted interpreter source is shell data, not a path. Avoid passing
+        // multiline or filesystem-impossible values to lstat while retaining
+        // lexical traversal and absolute-path checks above.
+        && isPlausibleExistingRelativePath(value)
         // A leading backslash in a Linux shell argument is commonly quoted
         // regex data (for example `\\(- [0-9]`), not a Windows rooted path.
         && !value.startsWith("\\")
