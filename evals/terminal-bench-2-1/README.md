@@ -79,5 +79,23 @@ npx --yes bun run eval:harbor -- \
   --analyze
 ```
 
+Tasks that download large Python wheels during verification can opt into a
+persistent host cache without changing the static task or engine profile:
+
+```sh
+npx --yes bun run eval:harbor -- \
+  --engine grok-4.5 \
+  --preset success-responsive \
+  --task terminal-bench/torch-tensor-parallelism \
+  --cache-dependencies \
+  --analyze
+```
+
+The default host directory is `~/.cache/harbor/uv-linux-amd64`. The resolved
+config records bind mounts for uv packages and uv-managed Python installations;
+the latter uses the sibling `~/.cache/harbor/uv-linux-amd64-python`. Both are
+outside Git. They are writable by benchmark code, so keep secrets out of them
+and delete both when a clean cache is required.
+
 The prior Terminal-Bench 2.0 configuration and results remain under
 `evals/terminal-bench-2` and `jobs/terminal-bench-2` for historical comparisons.

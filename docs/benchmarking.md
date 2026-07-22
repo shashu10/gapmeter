@@ -207,6 +207,30 @@ secret placeholder, and invokes the local fast analyzer after Harbor exits.
 The live run is billable. `--analyze` itself is offline and non-billable; it
 does not turn the preceding model run into a dry run.
 
+For tasks whose verifier installs large Python packages with `uv`, preserve the
+download cache across otherwise isolated Docker trials:
+
+```sh
+npx --yes bun run eval:harbor -- \
+  --engine grok-4.5 \
+  --preset success-responsive \
+  --task terminal-bench/torch-tensor-parallelism \
+  --cache-dependencies \
+  --analyze
+```
+
+The first run populates `~/.cache/harbor/uv-linux-amd64`; compatible later runs
+reuse its packages at `/root/.cache/uv` and its managed Python installations at
+`/root/.local/share/uv/python`. Pass a directory after `--cache-dependencies` to
+use another host location; the Python installations use its `-python` sibling.
+Keeping the two stores separate prevents `uv cache clean` from deleting the
+managed interpreter. This cache avoids repeated downloads but does not expose
+globally installed macOS packages to Linux and does not preserve the trial
+container. The absolute mounts are recorded in the resolved Harbor config, and
+the cache stays outside the repository and Git. Treat it as untrusted benchmark
+data: do not store secrets there, and delete both directories to force a clean
+download after running tasks you do not trust.
+
 Run the exact same benchmark and preset against Kimi K3 by changing one flag:
 
 ```sh
@@ -266,6 +290,7 @@ npx --yes bun run eval:harbor -- \
 - `--task` changes the sole task while keeping the benchmark's pinned dataset.
 - `--jobs-dir` must identify a new or empty directory.
 - `--benchmark` selects another static, model-free Harbor benchmark.
+- `--cache-dependencies [HOST_DIR]` persists the Docker trial's `uv` download cache.
 - `--print-config` resolves and validates without running.
 
 The runner refuses a non-empty jobs directory, preventing accidental mixing of

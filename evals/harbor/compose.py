@@ -22,9 +22,16 @@ DEFAULT_BENCHMARK = (
 DEFAULT_PRESETS_DIRECTORY = REPOSITORY_ROOT / "evals/harbor/presets"
 DEFAULT_PROMPTS_DIRECTORY = REPOSITORY_ROOT / "evals/harbor/prompts"
 DEFAULT_PROFILES_DIRECTORY = REPOSITORY_ROOT / "profiles"
+DEPENDENCY_CACHE_CONTAINER_PATH = "/root/.cache/uv"
+DEPENDENCY_PYTHON_CACHE_SUFFIX = "-python"
+DEPENDENCY_PYTHON_CONTAINER_PATH = "/root/.local/share/uv/python"
 
 _SAFE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _ENVIRONMENT_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def dependency_python_cache_path(cache_source: Path) -> Path:
+    return cache_source.with_name(cache_source.name + DEPENDENCY_PYTHON_CACHE_SUFFIX)
 
 
 @dataclass(frozen=True)
@@ -285,6 +292,7 @@ def resolve_run(
     max_tokens: int | str | None = None,
     max_usd: float | None = None,
     allow_network: bool | None = None,
+    dependency_cache_dir: Path | None = None,
     task_name: str | None = None,
     now: datetime | None = None,
 ) -> ResolvedRun:
@@ -332,6 +340,56 @@ def resolve_run(
         now or datetime.now(),
     )
     resolved = deepcopy(benchmark)
+    if dependency_cache_dir is not None:
+        cache_source = dependency_cache_dir.expanduser().resolve()
+        environment = resolved.get("environment")
+        if not isinstance(environment, dict):
+            raise ValueError("benchmark environment must be a JSON object")
+        environment_env = environment.get("env", {})
+        if not isinstance(environment_env, dict):
+            raise ValueError("benchmark environment env must be a JSON object")
+        environment_mounts = environment.get("mounts", [])
+        if not isinstance(environment_mounts, list):
+            raise ValueError("benchmark environment mounts must be a JSON array")
+        cache_environment = {
+            "UV_CACHE_DIR": DEPENDENCY_CACHE_CONTAINER_PATH,
+            "UV_PYTHON_INSTALL_DIR": DEPENDENCY_PYTHON_CONTAINER_PATH,
+        }
+        colliding_environment = sorted(cache_environment.keys() & environment_env.keys())
+        if colliding_environment:
+            raise ValueError(
+                "benchmark environment already defines "
+                + ", ".join(colliding_environment)
+            )
+        cache_targets = {
+            DEPENDENCY_CACHE_CONTAINER_PATH,
+            DEPENDENCY_PYTHON_CONTAINER_PATH,
+        }
+        if any(
+            isinstance(mount, dict)
+            and mount.get("target") in cache_targets
+            for mount in environment_mounts
+        ):
+            raise ValueError("benchmark environment already uses a dependency-cache target")
+        environment["env"] = {
+            **environment_env,
+            **cache_environment,
+        }
+        environment["mounts"] = [
+            *environment_mounts,
+            {
+                "type": "bind",
+                "source": str(cache_source),
+                "target": DEPENDENCY_CACHE_CONTAINER_PATH,
+                "bind": {"create_host_path": False},
+            },
+            {
+                "type": "bind",
+                "source": str(dependency_python_cache_path(cache_source)),
+                "target": DEPENDENCY_PYTHON_CONTAINER_PATH,
+                "bind": {"create_host_path": False},
+            },
+        ]
     resolved["job_name"] = _job_name(resolved, engine_id, preset)
     resolved["jobs_dir"] = str(selected_jobs_dir)
     agent_kwargs: dict[str, Any] = {

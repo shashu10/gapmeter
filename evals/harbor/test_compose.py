@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime
 import io
 import json
@@ -18,6 +18,9 @@ from evals.harbor.compose import (
     DEFAULT_PROMPTS_DIRECTORY,
     DEFAULT_PRESETS_DIRECTORY,
     DEFAULT_PROFILES_DIRECTORY,
+    DEPENDENCY_CACHE_CONTAINER_PATH,
+    DEPENDENCY_PYTHON_CONTAINER_PATH,
+    dependency_python_cache_path,
     list_engine_profiles,
     list_prompt_fragments,
     list_run_envelopes,
@@ -199,6 +202,42 @@ class CompositionMatrixTests(unittest.TestCase):
             },
         )
 
+    def test_dependency_cache_is_an_opt_in_environment_dimension(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gapmeter-cache-compose-test-") as temporary:
+            cache_dir = Path(temporary) / "uv-cache"
+            resolved = resolve_run(
+                engine_id="grok-4.5",
+                preset="success-responsive",
+                dependency_cache_dir=cache_dir,
+            )
+            config = JobConfig.model_validate(resolved.config)
+
+        self.assertEqual(
+            config.environment.env,
+            {
+                "UV_CACHE_DIR": DEPENDENCY_CACHE_CONTAINER_PATH,
+                "UV_PYTHON_INSTALL_DIR": DEPENDENCY_PYTHON_CONTAINER_PATH,
+            },
+        )
+        self.assertEqual(
+            config.environment.mounts,
+            [
+                {
+                    "type": "bind",
+                    "source": str(cache_dir.resolve()),
+                    "target": DEPENDENCY_CACHE_CONTAINER_PATH,
+                    "bind": {"create_host_path": False},
+                },
+                {
+                    "type": "bind",
+                    "source": str(dependency_python_cache_path(cache_dir.resolve())),
+                    "target": DEPENDENCY_PYTHON_CONTAINER_PATH,
+                    "bind": {"create_host_path": False},
+                },
+            ],
+        )
+        self.assertNotIn("UV_CACHE_DIR", config.agents[0].env)
+
     def test_task_override_retains_the_pinned_dataset(self) -> None:
         profile = list_engine_profiles()[0]
         resolved = resolve_run(
@@ -279,11 +318,137 @@ class CompositionMatrixTests(unittest.TestCase):
                     "/test/bin/harbor",
                     "run",
                     "-c",
-                    str(resolved_path),
+                    str(resolved_path.resolve()),
                     "--env-file",
                     str(env_file),
                 ],
             )
+
+    def test_runner_creates_and_records_the_selected_dependency_cache(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gapmeter-runner-cache-test-") as temporary:
+            root = Path(temporary)
+            jobs_dir = root / "jobs"
+            cache_dir = root / "cache" / "uv"
+            env_file = root / ".env"
+            env_file.write_text("XAI_API_KEY=test-value\n", encoding="utf-8")
+
+            with (
+                patch("evals.harbor.run.shutil.which", return_value="/test/bin/harbor"),
+                patch("evals.harbor.run.subprocess.run") as execute,
+            ):
+                execute.return_value.returncode = 0
+                with redirect_stdout(io.StringIO()):
+                    status = run_main(
+                        [
+                            "--engine",
+                            "grok-4.5",
+                            "--preset",
+                            "success-responsive",
+                            "--jobs-dir",
+                            str(jobs_dir),
+                            "--env-file",
+                            str(env_file),
+                            "--cache-dependencies",
+                            str(cache_dir),
+                        ]
+                    )
+
+            self.assertEqual(status, 0)
+            self.assertTrue(cache_dir.is_dir())
+            self.assertTrue(dependency_python_cache_path(cache_dir).is_dir())
+            resolved = _read_json(jobs_dir / "resolved-harbor-config.json")
+            self.assertEqual(
+                resolved["environment"]["env"],
+                {
+                    "UV_CACHE_DIR": DEPENDENCY_CACHE_CONTAINER_PATH,
+                    "UV_PYTHON_INSTALL_DIR": DEPENDENCY_PYTHON_CONTAINER_PATH,
+                },
+            )
+            self.assertEqual(
+                resolved["environment"]["mounts"],
+                [
+                    {
+                        "type": "bind",
+                        "source": str(cache_dir.resolve()),
+                        "target": DEPENDENCY_CACHE_CONTAINER_PATH,
+                        "bind": {"create_host_path": False},
+                    },
+                    {
+                        "type": "bind",
+                        "source": str(
+                            dependency_python_cache_path(cache_dir.resolve())
+                        ),
+                        "target": DEPENDENCY_PYTHON_CONTAINER_PATH,
+                        "bind": {"create_host_path": False},
+                    }
+                ],
+            )
+
+    def test_runner_rejects_a_dependency_cache_path_that_is_a_file(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gapmeter-runner-cache-file-test-") as temporary:
+            root = Path(temporary)
+            cache_path = root / "not-a-directory"
+            cache_path.write_text("occupied\n", encoding="utf-8")
+            env_file = root / ".env"
+            env_file.write_text("XAI_API_KEY=test-value\n", encoding="utf-8")
+
+            with (
+                patch("evals.harbor.run.shutil.which", return_value="/test/bin/harbor"),
+                patch("evals.harbor.run.subprocess.run") as execute,
+                redirect_stderr(io.StringIO()),
+                redirect_stdout(io.StringIO()),
+                self.assertRaises(SystemExit),
+            ):
+                run_main(
+                    [
+                        "--engine",
+                        "grok-4.5",
+                        "--env-file",
+                        str(env_file),
+                        "--jobs-dir",
+                        str(root / "jobs"),
+                        "--cache-dependencies",
+                        str(cache_path),
+                    ]
+                )
+
+            execute.assert_not_called()
+
+    def test_runner_rejects_dependency_cache_overlap_with_jobs(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="gapmeter-runner-cache-overlap-") as temporary:
+            root = Path(temporary)
+            jobs_dir = root / "jobs"
+            env_file = root / ".env"
+            env_file.write_text("XAI_API_KEY=test-value\n", encoding="utf-8")
+
+            for name, cache_path in (
+                ("equal", jobs_dir),
+                ("cache-inside-jobs", jobs_dir / "cache"),
+                ("jobs-inside-cache", root),
+            ):
+                with (
+                    self.subTest(case=name),
+                    patch("evals.harbor.run.shutil.which", return_value="/test/bin/harbor"),
+                    patch("evals.harbor.run.subprocess.run") as execute,
+                    redirect_stderr(io.StringIO()),
+                    redirect_stdout(io.StringIO()),
+                    self.assertRaises(SystemExit),
+                ):
+                    run_main(
+                        [
+                            "--engine",
+                            "grok-4.5",
+                            "--env-file",
+                            str(env_file),
+                            "--jobs-dir",
+                            str(jobs_dir),
+                            "--cache-dependencies",
+                            str(cache_path),
+                        ]
+                    )
+
+                execute.assert_not_called()
+                self.assertFalse(jobs_dir.exists())
 
     def test_runner_can_remove_terminal_bench_prompt_fragments(self) -> None:
         with tempfile.TemporaryDirectory(prefix="gapmeter-runner-no-prompt-test-") as temporary:

@@ -15,12 +15,18 @@ from typing import Sequence
 
 from evals.harbor.compose import (
     DEFAULT_BENCHMARK,
+    DEPENDENCY_CACHE_CONTAINER_PATH,
+    DEPENDENCY_PYTHON_CONTAINER_PATH,
     REPOSITORY_ROOT,
+    dependency_python_cache_path,
     list_engine_profiles,
     list_prompt_fragments,
     list_run_envelopes,
     resolve_run,
 )
+
+
+DEFAULT_DEPENDENCY_CACHE_DIRECTORY = Path.home() / ".cache/harbor/uv-linux-amd64"
 
 
 def _token_limit(value: str) -> int | str:
@@ -68,6 +74,17 @@ def _parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=None,
         help="override the selected preset's agent-network policy",
+    )
+    parser.add_argument(
+        "--cache-dependencies",
+        nargs="?",
+        const=DEFAULT_DEPENDENCY_CACHE_DIRECTORY,
+        type=Path,
+        metavar="HOST_DIR",
+        help=(
+            "persist uv downloads across Docker trials; optionally provide the host "
+            f"cache directory (default: {DEFAULT_DEPENDENCY_CACHE_DIRECTORY})"
+        ),
     )
     prompt_group = parser.add_mutually_exclusive_group()
     prompt_group.add_argument(
@@ -153,6 +170,27 @@ def _env_file_has_credential(path: Path, name: str) -> bool:
     return False
 
 
+def _paths_overlap(left: Path, right: Path) -> bool:
+    return left == right or left.is_relative_to(right) or right.is_relative_to(left)
+
+
+def _validate_dependency_cache_paths(
+    parser: argparse.ArgumentParser,
+    *,
+    cache_paths: tuple[Path, ...],
+    jobs_dir: Path,
+) -> None:
+    repository = REPOSITORY_ROOT.resolve()
+    home = Path.home().resolve()
+    for cache_path in cache_paths:
+        if _paths_overlap(cache_path, jobs_dir):
+            parser.error("dependency cache must not overlap the jobs directory")
+        if _paths_overlap(cache_path, repository):
+            parser.error("dependency cache must not overlap the repository")
+        if cache_path == home or home.is_relative_to(cache_path):
+            parser.error("dependency cache must not be the home directory or its ancestor")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
@@ -185,6 +223,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_tokens=args.max_tokens,
             max_usd=args.max_usd,
             allow_network=args.allow_network,
+            dependency_cache_dir=args.cache_dependencies,
             task_name=args.task,
             prompt_fragments=selected_prompt_fragments,
         )
@@ -223,8 +262,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     jobs_dir = resolved.jobs_dir
     if not jobs_dir.is_absolute():
         jobs_dir = REPOSITORY_ROOT / jobs_dir
+    jobs_dir = jobs_dir.resolve()
     if jobs_dir.exists() and any(jobs_dir.iterdir()):
         parser.error(f"jobs directory is not empty; choose a fresh path: {jobs_dir}")
+    dependency_cache_dir: Path | None = args.cache_dependencies
+    dependency_python_cache_dir: Path | None = None
+    if dependency_cache_dir is not None:
+        dependency_cache_dir = dependency_cache_dir.expanduser().resolve()
+        dependency_python_cache_dir = dependency_python_cache_path(
+            dependency_cache_dir
+        )
+        _validate_dependency_cache_paths(
+            parser,
+            cache_paths=(dependency_cache_dir, dependency_python_cache_dir),
+            jobs_dir=jobs_dir,
+        )
+        try:
+            dependency_cache_dir.mkdir(parents=True, exist_ok=True)
+            dependency_python_cache_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            parser.error(f"could not prepare dependency cache: {error}")
     jobs_dir.mkdir(parents=True, exist_ok=True)
     config_path = jobs_dir / "resolved-harbor-config.json"
     config = dict(resolved.config)
@@ -246,6 +303,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"${limits['max_usd']:g} stop threshold · network {str(limits['allow_network']).lower()}"
     )
     print(f"api key    {resolved.profile.api_key_env} from {_display_path(env_file)}")
+    print(
+        "cache      "
+        + (
+            f"{dependency_cache_dir} -> {DEPENDENCY_CACHE_CONTAINER_PATH}; "
+            f"{dependency_python_cache_dir} -> "
+            f"{DEPENDENCY_PYTHON_CONTAINER_PATH}"
+            if dependency_cache_dir is not None
+            else "disabled"
+        )
+    )
     print(f"jobs       {_display_path(jobs_dir)}")
     print(f"config     {_display_path(config_path)}")
     print(f"command    PYTHONPATH={shlex.quote(str(REPOSITORY_ROOT))} {shlex.join(command)}")
