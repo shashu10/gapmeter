@@ -15,18 +15,22 @@ from typing import Sequence
 
 from evals.harbor.compose import (
     DEFAULT_BENCHMARK,
+    DEPENDENCY_CACHE_SHARED_WRITABLE_LOCAL,
     DEPENDENCY_CACHE_CONTAINER_PATH,
     DEPENDENCY_PYTHON_CONTAINER_PATH,
     REPOSITORY_ROOT,
     dependency_python_cache_path,
     list_engine_profiles,
+    list_execution_profiles,
     list_prompt_fragments,
     list_run_envelopes,
     resolve_run,
 )
 
 
-DEFAULT_DEPENDENCY_CACHE_DIRECTORY = Path.home() / ".cache/harbor/uv-linux-amd64"
+DEFAULT_DEPENDENCY_CACHE_DIRECTORY = (
+    Path.home() / ".cache/harbor/gapmeter-uv-shared-local"
+)
 
 
 def _token_limit(value: str) -> int | str:
@@ -44,12 +48,26 @@ def _token_limit(value: str) -> int | str:
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description=(
-            "Compose a static benchmark, an engine profile, a run preset, and optional prompt fragments, "
-            "then launch one reproducible Harbor job."
+            "Compose a static benchmark, engine profile, budget preset, execution "
+            "profile, and optional prompt fragments, then launch one Harbor job."
         )
     )
     parser.add_argument("--engine", help="profile id from profiles/*.toml")
     parser.add_argument("--preset", default="smoke", help="run preset (default: smoke)")
+    parser.add_argument(
+        "--execution-profile",
+        default=None,
+        help="execution profile (default: contained)",
+    )
+    parser.add_argument(
+        "--allow-network",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "deprecated compatibility alias: --allow-network selects networked; "
+            "--no-allow-network selects contained"
+        ),
+    )
     parser.add_argument(
         "--benchmark",
         type=Path,
@@ -70,20 +88,15 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--max-usd", type=float, help="override the selected preset")
     parser.add_argument(
-        "--allow-network",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="override the selected preset's agent-network policy",
-    )
-    parser.add_argument(
         "--cache-dependencies",
         nargs="?",
         const=DEFAULT_DEPENDENCY_CACHE_DIRECTORY,
         type=Path,
         metavar="HOST_DIR",
         help=(
-            "persist uv downloads across Docker trials; optionally provide the host "
-            f"cache directory (default: {DEFAULT_DEPENDENCY_CACHE_DIRECTORY})"
+            "use LOCAL/NONCANONICAL writable uv state shared across Docker trials; "
+            "optionally provide the host directory "
+            f"(default: {DEFAULT_DEPENDENCY_CACHE_DIRECTORY})"
         ),
     )
     prompt_group = parser.add_mutually_exclusive_group()
@@ -114,33 +127,65 @@ def _parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--list-engines", action="store_true")
     parser.add_argument("--list-presets", action="store_true")
+    parser.add_argument("--list-execution-profiles", action="store_true")
     parser.add_argument("--list-prompts", action="store_true")
     return parser
 
 
-def _print_catalog(*, engines: bool, presets: bool, prompts: bool) -> None:
+def _resolve_execution_profile_selection(
+    explicit_profile: str | None,
+    legacy_allow_network: bool | None,
+) -> str:
+    if legacy_allow_network is None:
+        return explicit_profile or "contained"
+    legacy_profile = "networked" if legacy_allow_network else "contained"
+    if explicit_profile is not None and explicit_profile != legacy_profile:
+        legacy_flag = "--allow-network" if legacy_allow_network else "--no-allow-network"
+        raise ValueError(
+            f"{legacy_flag} conflicts with --execution-profile {explicit_profile}"
+        )
+    return explicit_profile or legacy_profile
+
+
+def _print_catalog(
+    *,
+    engines: bool,
+    presets: bool,
+    executions: bool,
+    prompts: bool,
+) -> None:
+    sections: list[list[str]] = []
     if engines:
-        print("ENGINE\tPROVIDER/MODEL\tDEFAULT OUTPUT TOKENS\tAPI KEY")
+        section = ["ENGINE\tPROVIDER/MODEL\tDEFAULT OUTPUT TOKENS\tAPI KEY"]
         for profile in list_engine_profiles():
-            print(
+            section.append(
                 f"{profile.id}\t{profile.harbor_model}\t"
                 f"{profile.default_max_tokens}\t{profile.api_key_env}"
             )
-    if engines and presets:
-        print()
+        sections.append(section)
     if presets:
-        print("PRESET\tMAX TURNS\tMAX TOKENS\tMAX USD\tNETWORK")
+        section = ["PRESET\tMAX TURNS\tMAX TOKENS\tMAX USD"]
         for envelope in list_run_envelopes():
-            print(
+            section.append(
                 f"{envelope.name}\t{envelope.max_turns}\t{envelope.max_tokens}\t"
-                f"{envelope.max_usd:g}\t{str(envelope.allow_network).lower()}"
+                f"{envelope.max_usd:g}"
             )
-    if (engines or presets) and prompts:
-        print()
+        sections.append(section)
+    if executions:
+        section = ["EXECUTION\tAGENT NETWORK\tCANONICAL\tDESCRIPTION"]
+        for execution in list_execution_profiles():
+            section.append(
+                f"{execution.name}\t"
+                f"{'enabled' if execution.allow_network else 'command-policy-deny'}\t"
+                f"{str(execution.canonical).lower()}\t{execution.description}"
+            )
+        sections.append(section)
     if prompts:
-        print("PROMPT FRAGMENT\tSHA256")
+        section = ["PROMPT FRAGMENT\tSHA256"]
         for fragment in list_prompt_fragments():
-            print(f"{fragment.name}\t{fragment.sha256}")
+            section.append(f"{fragment.name}\t{fragment.sha256}")
+        sections.append(section)
+    print("\n\n".join("\n".join(section) for section in sections))
 
 
 def _display_path(path: Path) -> str:
@@ -194,15 +239,37 @@ def _validate_dependency_cache_paths(
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _parser()
     args = parser.parse_args(argv)
-    if args.list_engines or args.list_presets or args.list_prompts:
+    if (
+        args.list_engines
+        or args.list_presets
+        or args.list_execution_profiles
+        or args.list_prompts
+    ):
         _print_catalog(
             engines=args.list_engines,
             presets=args.list_presets,
+            executions=args.list_execution_profiles,
             prompts=args.list_prompts,
         )
         return 0
     if not args.engine:
-        parser.error("--engine is required unless listing engines, presets, or prompts")
+        parser.error(
+            "--engine is required unless listing engines, presets, executions, or prompts"
+        )
+    try:
+        selected_execution_profile = _resolve_execution_profile_selection(
+            args.execution_profile,
+            args.allow_network,
+        )
+    except ValueError as error:
+        parser.error(str(error))
+    if args.allow_network is not None:
+        legacy_flag = "--allow-network" if args.allow_network else "--no-allow-network"
+        print(
+            f"warning: {legacy_flag} is deprecated for Harbor evals; use "
+            f"--execution-profile {selected_execution_profile}",
+            file=sys.stderr,
+        )
 
     if args.no_prompt_fragments:
         selected_prompt_fragments: tuple[str, ...] = ()
@@ -217,12 +284,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         resolved = resolve_run(
             engine_id=args.engine,
             preset=args.preset,
+            execution_profile=selected_execution_profile,
             benchmark_path=args.benchmark,
             jobs_dir=args.jobs_dir,
             max_turns=args.max_turns,
             max_tokens=args.max_tokens,
             max_usd=args.max_usd,
-            allow_network=args.allow_network,
             dependency_cache_dir=args.cache_dependencies,
             task_name=args.task,
             prompt_fragments=selected_prompt_fragments,
@@ -284,14 +351,26 @@ def main(argv: Sequence[str] | None = None) -> int:
             parser.error(f"could not prepare dependency cache: {error}")
     jobs_dir.mkdir(parents=True, exist_ok=True)
     config_path = jobs_dir / "resolved-harbor-config.json"
+    provenance_path = jobs_dir / "resolved-run-provenance.json"
     config = dict(resolved.config)
     config["jobs_dir"] = str(jobs_dir)
     _write_config(config_path, config)
+    provenance = {
+        **resolved.provenance,
+        "jobs_dir": str(jobs_dir),
+        "resolved_config_path": str(config_path),
+    }
+    _write_config(provenance_path, provenance)
 
     command = [harbor, "run", "-c", str(config_path), "--env-file", str(env_file)]
     print(f"benchmark  {_display_path(resolved.benchmark_path)}")
     print(f"engine     {resolved.profile.id} ({resolved.profile.harbor_model})")
     print(f"preset     {resolved.envelope.name}")
+    print(
+        f"execution  {resolved.execution.name} · agent network "
+        f"{'enabled' if resolved.execution.allow_network else 'command-policy-deny'} · "
+        f"canonical {str(resolved.execution.canonical).lower()}"
+    )
     print(
         "prompts    "
         + (", ".join(fragment.name for fragment in resolved.prompt_fragments) or "none")
@@ -300,21 +379,23 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(
         "limits     "
         f"{limits['max_turns']} turns · {limits['max_tokens']} max tokens/response · "
-        f"${limits['max_usd']:g} stop threshold · network {str(limits['allow_network']).lower()}"
+        f"${limits['max_usd']:g} stop threshold"
     )
     print(f"api key    {resolved.profile.api_key_env} from {_display_path(env_file)}")
     print(
         "cache      "
         + (
+            f"{DEPENDENCY_CACHE_SHARED_WRITABLE_LOCAL} · "
             f"{dependency_cache_dir} -> {DEPENDENCY_CACHE_CONTAINER_PATH}; "
             f"{dependency_python_cache_dir} -> "
             f"{DEPENDENCY_PYTHON_CONTAINER_PATH}"
             if dependency_cache_dir is not None
-            else "disabled"
+            else "disabled · canonical"
         )
     )
     print(f"jobs       {_display_path(jobs_dir)}")
     print(f"config     {_display_path(config_path)}")
+    print(f"provenance {_display_path(provenance_path)}")
     print(f"command    PYTHONPATH={shlex.quote(str(REPOSITORY_ROOT))} {shlex.join(command)}")
     sys.stdout.flush()
 

@@ -15,21 +15,30 @@ from harbor.models.job.config import JobConfig
 
 from evals.harbor.compose import (
     DEFAULT_BENCHMARK,
+    DEFAULT_EXECUTION_PROFILES_DIRECTORY,
     DEFAULT_PROMPTS_DIRECTORY,
     DEFAULT_PRESETS_DIRECTORY,
     DEFAULT_PROFILES_DIRECTORY,
+    DEPENDENCY_CACHE_DISABLED,
     DEPENDENCY_CACHE_CONTAINER_PATH,
+    DEPENDENCY_CACHE_SHARED_WRITABLE_LOCAL,
     DEPENDENCY_PYTHON_CONTAINER_PATH,
     dependency_python_cache_path,
     list_engine_profiles,
+    list_execution_profiles,
     list_prompt_fragments,
     list_run_envelopes,
     load_engine_profile,
+    load_execution_profile,
     load_prompt_fragment,
     load_run_envelope,
     resolve_run,
 )
-from evals.harbor.run import _env_file_has_credential, main as run_main
+from evals.harbor.run import (
+    DEFAULT_DEPENDENCY_CACHE_DIRECTORY,
+    _env_file_has_credential,
+    main as run_main,
+)
 
 
 DATASET_NAME = "terminal-bench/terminal-bench-2-1"
@@ -83,6 +92,7 @@ class CompositionMatrixTests(unittest.TestCase):
     def test_every_profile_composes_with_every_preset(self) -> None:
         profiles = list_engine_profiles()
         envelopes = list_run_envelopes()
+        executions = list_execution_profiles()
         self.assertEqual(
             len(profiles),
             len(list(DEFAULT_PROFILES_DIRECTORY.glob("*.toml"))),
@@ -91,50 +101,75 @@ class CompositionMatrixTests(unittest.TestCase):
             len(envelopes),
             len(list(DEFAULT_PRESETS_DIRECTORY.glob("*.json"))),
         )
+        self.assertEqual(
+            len(executions),
+            len(list(DEFAULT_EXECUTION_PROFILES_DIRECTORY.glob("*.json"))),
+        )
         self.assertGreater(len(profiles), 0)
         self.assertGreater(len(envelopes), 0)
+        self.assertGreater(len(executions), 0)
 
         for profile in profiles:
             raw_profile = _read_toml(profile.path)
             for envelope in envelopes:
                 raw_preset = _read_json(envelope.path)
-                with self.subTest(engine=profile.id, preset=envelope.name):
-                    resolved = resolve_run(
-                        engine_id=profile.id,
+                self.assertNotIn("allow_network", raw_preset)
+                for execution in executions:
+                    raw_execution = _read_json(execution.path)
+                    with self.subTest(
+                        engine=profile.id,
                         preset=envelope.name,
-                        now=datetime(2026, 7, 20, 12, 34, 56),
-                    )
-                    config = JobConfig.model_validate(resolved.config)
+                        execution=execution.name,
+                    ):
+                        resolved = resolve_run(
+                            engine_id=profile.id,
+                            preset=envelope.name,
+                            execution_profile=execution.name,
+                            now=datetime(2026, 7, 20, 12, 34, 56),
+                        )
+                        config = JobConfig.model_validate(resolved.config)
 
-                    self.assertEqual(len(config.agents), 1)
-                    agent = config.agents[0]
-                    self.assertEqual(
-                        agent.import_path,
-                        "evals.harbor.agent:GapmeterAgent",
-                    )
-                    self.assertEqual(
-                        agent.model_name,
-                        f'{raw_profile["provider"]}/{raw_profile["model"]}',
-                    )
-                    expected_tokens = (
-                        raw_profile["default_max_tokens"]
-                        if raw_preset["max_tokens"] == "profile"
-                        else raw_preset["max_tokens"]
-                    )
-                    self.assertEqual(
-                        agent.kwargs,
-                        {
-                            "engine_id": raw_profile["id"],
-                            "max_turns": raw_preset["max_turns"],
-                            "max_tokens": expected_tokens,
-                            "max_usd": raw_preset["max_usd"],
-                            "allow_network": raw_preset["allow_network"],
-                        },
-                    )
-                    key_name = raw_profile["api_key_env"]
-                    self.assertEqual(agent.env, {key_name: f"${{{key_name}}}"})
-                    self.assertEqual(config.datasets[0].ref, DATASET_DIGEST)
-                    self.assertEqual(config.datasets[0].task_names, [TASK_NAME])
+                        self.assertEqual(len(config.agents), 1)
+                        agent = config.agents[0]
+                        self.assertEqual(
+                            agent.import_path,
+                            "evals.harbor.agent:GapmeterAgent",
+                        )
+                        self.assertEqual(
+                            agent.model_name,
+                            f'{raw_profile["provider"]}/{raw_profile["model"]}',
+                        )
+                        expected_tokens = (
+                            raw_profile["default_max_tokens"]
+                            if raw_preset["max_tokens"] == "profile"
+                            else raw_preset["max_tokens"]
+                        )
+                        self.assertEqual(
+                            agent.kwargs,
+                            {
+                                "engine_id": raw_profile["id"],
+                                "max_turns": raw_preset["max_turns"],
+                                "max_tokens": expected_tokens,
+                                "max_usd": raw_preset["max_usd"],
+                                "allow_network": raw_execution["allow_network"],
+                            },
+                        )
+                        key_name = raw_profile["api_key_env"]
+                        self.assertEqual(agent.env, {key_name: f"${{{key_name}}}"})
+                        self.assertEqual(config.datasets[0].ref, DATASET_DIGEST)
+                        self.assertEqual(config.datasets[0].task_names, [TASK_NAME])
+                        self.assertIn(execution.name, config.job_name)
+                        self.assertIn(execution.name, str(config.jobs_dir))
+                        self.assertEqual(
+                            resolved.provenance["execution"]["profile"],
+                            execution.name,
+                        )
+                        self.assertEqual(
+                            resolved.provenance["execution"]["agent_network"][
+                                "allow_network"
+                            ],
+                            raw_execution["allow_network"],
+                        )
 
     def test_terminal_bench_prompt_is_an_explicit_composable_agent_dimension(self) -> None:
         fragment = load_prompt_fragment("terminal-bench")
@@ -180,11 +215,11 @@ class CompositionMatrixTests(unittest.TestCase):
         resolved = resolve_run(
             engine_id=profile.id,
             preset="success",
+            execution_profile="networked",
             jobs_dir=selected_jobs_dir,
             max_turns=7,
             max_tokens=777,
             max_usd=3.25,
-            allow_network=True,
         )
         config = JobConfig.model_validate(resolved.config)
         agent = config.agents[0]
@@ -201,6 +236,8 @@ class CompositionMatrixTests(unittest.TestCase):
                 "allow_network": True,
             },
         )
+        self.assertEqual(resolved.execution.name, "networked")
+        self.assertFalse(resolved.provenance["canonical_environment"])
 
     def test_dependency_cache_is_an_opt_in_environment_dimension(self) -> None:
         with tempfile.TemporaryDirectory(prefix="gapmeter-cache-compose-test-") as temporary:
@@ -237,6 +274,46 @@ class CompositionMatrixTests(unittest.TestCase):
             ],
         )
         self.assertNotIn("UV_CACHE_DIR", config.agents[0].env)
+        self.assertEqual(
+            resolved.provenance["dependency_cache"]["mode"],
+            DEPENDENCY_CACHE_SHARED_WRITABLE_LOCAL,
+        )
+        self.assertFalse(resolved.provenance["dependency_cache"]["canonical"])
+        self.assertTrue(resolved.provenance["dependency_cache"]["writable"])
+        self.assertFalse(resolved.provenance["canonical_environment"])
+        self.assertIn("local-cache", config.job_name)
+        self.assertIn("local-cache", str(config.jobs_dir))
+
+    def test_default_execution_and_cache_are_canonical_and_explicit(self) -> None:
+        resolved = resolve_run(engine_id="claude-haiku", preset="smoke")
+
+        self.assertEqual(resolved.execution.name, "contained")
+        self.assertEqual(
+            resolved.provenance["execution"]["agent_network"],
+            {
+                "allow_network": False,
+                "mode": "command-policy-deny",
+                "enforcement": "gapmeter-command-policy",
+                "container_egress": {
+                    "status": "unknown-to-gapmeter",
+                    "policy_source": "harbor-task-environment",
+                    "controlled_by_gapmeter": False,
+                },
+            },
+        )
+        self.assertEqual(
+            resolved.provenance["dependency_cache"]["mode"],
+            DEPENDENCY_CACHE_DISABLED,
+        )
+        self.assertTrue(resolved.provenance["canonical_environment"])
+
+    def test_default_shared_cache_name_does_not_claim_a_container_architecture(self) -> None:
+        self.assertEqual(
+            DEFAULT_DEPENDENCY_CACHE_DIRECTORY.name,
+            "gapmeter-uv-shared-local",
+        )
+        self.assertNotIn("amd64", str(DEFAULT_DEPENDENCY_CACHE_DIRECTORY))
+        self.assertNotIn("arm64", str(DEFAULT_DEPENDENCY_CACHE_DIRECTORY))
 
     def test_task_override_retains_the_pinned_dataset(self) -> None:
         profile = list_engine_profiles()[0]
@@ -277,19 +354,22 @@ class CompositionMatrixTests(unittest.TestCase):
             jobs_dir = root / "jobs"
             env_file = root / ".env"
             env_file.write_text("ANTHROPIC_API_KEY=test-value\n", encoding="utf-8")
+            output = io.StringIO()
 
             with (
                 patch("evals.harbor.run.shutil.which", return_value="/test/bin/harbor"),
                 patch("evals.harbor.run.subprocess.run") as execute,
             ):
                 execute.return_value.returncode = 0
-                with redirect_stdout(io.StringIO()):
+                with redirect_stdout(output):
                     status = run_main(
                         [
                             "--engine",
                             "claude-sonnet",
                             "--preset",
                             "success",
+                            "--execution-profile",
+                            "networked",
                             "--jobs-dir",
                             str(jobs_dir),
                             "--env-file",
@@ -300,6 +380,7 @@ class CompositionMatrixTests(unittest.TestCase):
             self.assertEqual(status, 0)
             resolved_path = jobs_dir / "resolved-harbor-config.json"
             resolved = _read_json(resolved_path)
+            provenance = _read_json(jobs_dir / "resolved-run-provenance.json")
             self.assertEqual(
                 resolved["agents"][0]["model_name"],
                 "anthropic/claude-sonnet-5",
@@ -311,6 +392,16 @@ class CompositionMatrixTests(unittest.TestCase):
                 ],
                 ["terminal-bench"],
             )
+            self.assertTrue(resolved["agents"][0]["kwargs"]["allow_network"])
+            self.assertEqual(provenance["execution"]["profile"], "networked")
+            self.assertEqual(
+                provenance["dependency_cache"]["mode"],
+                DEPENDENCY_CACHE_DISABLED,
+            )
+            self.assertFalse(provenance["canonical_environment"])
+            self.assertEqual(provenance["jobs_dir"], str(jobs_dir.resolve()))
+            self.assertIn("execution  networked", output.getvalue())
+            self.assertIn("provenance ", output.getvalue())
             command = execute.call_args.args[0]
             self.assertEqual(
                 command,
@@ -324,6 +415,94 @@ class CompositionMatrixTests(unittest.TestCase):
                 ],
             )
 
+    def test_runner_maps_deprecated_network_flags_to_execution_profiles(self) -> None:
+        cases = (
+            ("--allow-network", "networked", True),
+            ("--no-allow-network", "contained", False),
+        )
+        for flag, expected_profile, expected_network in cases:
+            with (
+                self.subTest(flag=flag),
+                tempfile.TemporaryDirectory(
+                    prefix="gapmeter-runner-network-alias-test-"
+                ) as temporary,
+            ):
+                root = Path(temporary)
+                jobs_dir = root / "jobs"
+                env_file = root / ".env"
+                env_file.write_text(
+                    "ANTHROPIC_API_KEY=test-value\n",
+                    encoding="utf-8",
+                )
+                warnings = io.StringIO()
+
+                with (
+                    patch(
+                        "evals.harbor.run.shutil.which",
+                        return_value="/test/bin/harbor",
+                    ),
+                    patch("evals.harbor.run.subprocess.run") as execute,
+                    redirect_stderr(warnings),
+                    redirect_stdout(io.StringIO()),
+                ):
+                    execute.return_value.returncode = 0
+                    status = run_main(
+                        [
+                            "--engine",
+                            "claude-haiku",
+                            "--preset",
+                            "smoke",
+                            flag,
+                            "--jobs-dir",
+                            str(jobs_dir),
+                            "--env-file",
+                            str(env_file),
+                        ]
+                    )
+
+                self.assertEqual(status, 0)
+                config = _read_json(jobs_dir / "resolved-harbor-config.json")
+                provenance = _read_json(jobs_dir / "resolved-run-provenance.json")
+                self.assertEqual(
+                    config["agents"][0]["kwargs"]["allow_network"],
+                    expected_network,
+                )
+                self.assertEqual(
+                    provenance["execution"]["profile"],
+                    expected_profile,
+                )
+                self.assertIn("deprecated", warnings.getvalue())
+                self.assertIn(
+                    f"--execution-profile {expected_profile}",
+                    warnings.getvalue(),
+                )
+
+    def test_runner_rejects_conflicting_network_alias_and_execution_profile(self) -> None:
+        conflicts = (
+            ("contained", "--allow-network"),
+            ("networked", "--no-allow-network"),
+        )
+        for profile, flag in conflicts:
+            with (
+                self.subTest(profile=profile, flag=flag),
+                patch("evals.harbor.run.shutil.which") as locate_harbor,
+                redirect_stderr(io.StringIO()),
+                redirect_stdout(io.StringIO()),
+                self.assertRaises(SystemExit),
+            ):
+                run_main(
+                    [
+                        "--engine",
+                        "claude-haiku",
+                        "--execution-profile",
+                        profile,
+                        flag,
+                        "--print-config",
+                    ]
+                )
+
+            locate_harbor.assert_not_called()
+
     def test_runner_creates_and_records_the_selected_dependency_cache(self) -> None:
         with tempfile.TemporaryDirectory(prefix="gapmeter-runner-cache-test-") as temporary:
             root = Path(temporary)
@@ -331,13 +510,14 @@ class CompositionMatrixTests(unittest.TestCase):
             cache_dir = root / "cache" / "uv"
             env_file = root / ".env"
             env_file.write_text("XAI_API_KEY=test-value\n", encoding="utf-8")
+            output = io.StringIO()
 
             with (
                 patch("evals.harbor.run.shutil.which", return_value="/test/bin/harbor"),
                 patch("evals.harbor.run.subprocess.run") as execute,
             ):
                 execute.return_value.returncode = 0
-                with redirect_stdout(io.StringIO()):
+                with redirect_stdout(output):
                     status = run_main(
                         [
                             "--engine",
@@ -357,6 +537,7 @@ class CompositionMatrixTests(unittest.TestCase):
             self.assertTrue(cache_dir.is_dir())
             self.assertTrue(dependency_python_cache_path(cache_dir).is_dir())
             resolved = _read_json(jobs_dir / "resolved-harbor-config.json")
+            provenance = _read_json(jobs_dir / "resolved-run-provenance.json")
             self.assertEqual(
                 resolved["environment"]["env"],
                 {
@@ -382,6 +563,16 @@ class CompositionMatrixTests(unittest.TestCase):
                         "bind": {"create_host_path": False},
                     }
                 ],
+            )
+            self.assertEqual(
+                provenance["dependency_cache"]["mode"],
+                DEPENDENCY_CACHE_SHARED_WRITABLE_LOCAL,
+            )
+            self.assertFalse(provenance["dependency_cache"]["canonical"])
+            self.assertFalse(provenance["canonical_environment"])
+            self.assertIn(
+                DEPENDENCY_CACHE_SHARED_WRITABLE_LOCAL,
+                output.getvalue(),
             )
 
     def test_runner_rejects_a_dependency_cache_path_that_is_a_file(self) -> None:
@@ -486,7 +677,7 @@ class CompositionMatrixTests(unittest.TestCase):
 
 
 class InvalidCompositionInputTests(unittest.TestCase):
-    def test_rejects_unsafe_or_missing_profile_and_preset_names(self) -> None:
+    def test_rejects_unsafe_or_missing_composition_names(self) -> None:
         with self.assertRaisesRegex(ValueError, "engine id contains unsupported"):
             load_engine_profile("../secret")
         with self.assertRaisesRegex(ValueError, "Could not read engine profile"):
@@ -495,6 +686,10 @@ class InvalidCompositionInputTests(unittest.TestCase):
             load_run_envelope("../success")
         with self.assertRaisesRegex(ValueError, "Could not read run preset"):
             load_run_envelope("not-installed")
+        with self.assertRaisesRegex(ValueError, "execution profile name contains unsupported"):
+            load_execution_profile("../networked")
+        with self.assertRaisesRegex(ValueError, "Could not read execution profile"):
+            load_execution_profile("not-installed")
         with self.assertRaisesRegex(ValueError, "prompt fragment name contains unsupported"):
             load_prompt_fragment("../secret")
         with self.assertRaisesRegex(ValueError, "Could not read prompt fragment"):
@@ -514,7 +709,6 @@ class InvalidCompositionInputTests(unittest.TestCase):
             ("turns", {"max_turns": 0}, "max_turns must be a positive integer"),
             ("tokens", {"max_tokens": 0}, "max_tokens must be a positive integer"),
             ("usd", {"max_usd": -0.01}, "max_usd must be a finite non-negative number"),
-            ("network", {"allow_network": "false"}, "allow_network must be true or false"),
         )
         for name, overrides, message in invalid_cases:
             with self.subTest(case=name), self.assertRaisesRegex(ValueError, message):
@@ -535,13 +729,15 @@ class InvalidCompositionInputTests(unittest.TestCase):
                     benchmark_path=path,
                 )
 
-    def test_rejects_malformed_profile_and_preset_files(self) -> None:
+    def test_rejects_malformed_profile_preset_and_execution_files(self) -> None:
         with tempfile.TemporaryDirectory(prefix="gapmeter-compose-test-") as temporary:
             root = Path(temporary)
             profiles = root / "profiles"
             presets = root / "presets"
+            executions = root / "executions"
             profiles.mkdir()
             presets.mkdir()
+            executions.mkdir()
 
             (profiles / "bad.toml").write_text(
                 "\n".join(
@@ -563,18 +759,51 @@ class InvalidCompositionInputTests(unittest.TestCase):
             (presets / "bad.json").write_text(
                 json.dumps(
                     {
-                        "schema_version": 1,
+                        "schema_version": 2,
                         "name": "bad",
                         "max_turns": 1,
                         "max_tokens": "profile",
                         "max_usd": 0,
+                        "allow_network": False,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(ValueError, "must not define allow_network"):
+                load_run_envelope("bad", presets)
+
+            (executions / "bad.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "name": "bad",
                         "allow_network": "false",
+                        "canonical": False,
+                        "description": "bad execution profile",
                     }
                 ),
                 encoding="utf-8",
             )
             with self.assertRaisesRegex(ValueError, "allow_network must be true or false"):
-                load_run_envelope("bad", presets)
+                load_execution_profile("bad", executions)
+
+            (executions / "networked-canonical.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": 1,
+                        "name": "networked-canonical",
+                        "allow_network": True,
+                        "canonical": True,
+                        "description": "invalid canonical network profile",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(
+                ValueError,
+                "allow_network=true must set canonical=false",
+            ):
+                load_execution_profile("networked-canonical", executions)
 
 
 if __name__ == "__main__":

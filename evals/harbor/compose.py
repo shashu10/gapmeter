@@ -20,9 +20,12 @@ DEFAULT_BENCHMARK = (
     / "evals/terminal-bench-2-1/harbor-schemelike-metacircular-eval.json"
 )
 DEFAULT_PRESETS_DIRECTORY = REPOSITORY_ROOT / "evals/harbor/presets"
+DEFAULT_EXECUTION_PROFILES_DIRECTORY = REPOSITORY_ROOT / "evals/harbor/execution-profiles"
 DEFAULT_PROMPTS_DIRECTORY = REPOSITORY_ROOT / "evals/harbor/prompts"
 DEFAULT_PROFILES_DIRECTORY = REPOSITORY_ROOT / "profiles"
 DEPENDENCY_CACHE_CONTAINER_PATH = "/root/.cache/uv"
+DEPENDENCY_CACHE_DISABLED = "disabled"
+DEPENDENCY_CACHE_SHARED_WRITABLE_LOCAL = "shared-writable-local-noncanonical"
 DEPENDENCY_PYTHON_CACHE_SUFFIX = "-python"
 DEPENDENCY_PYTHON_CONTAINER_PATH = "/root/.local/share/uv/python"
 
@@ -56,7 +59,15 @@ class RunEnvelope:
     max_turns: int
     max_tokens: int | str
     max_usd: float
+    path: Path
+
+
+@dataclass(frozen=True)
+class ExecutionProfile:
+    name: str
     allow_network: bool
+    canonical: bool
+    description: str
     path: Path
 
 
@@ -73,9 +84,11 @@ class ResolvedRun:
     benchmark_path: Path
     profile: EngineProfile
     envelope: RunEnvelope
+    execution: ExecutionProfile
     prompt_fragments: tuple[PromptFragment, ...]
     jobs_dir: Path
     config: dict[str, Any]
+    provenance: dict[str, Any]
 
 
 def _read_json_object(path: Path, label: str) -> dict[str, Any]:
@@ -168,8 +181,8 @@ def load_run_envelope(
         raise ValueError("preset contains unsupported characters")
     path = (presets_directory / f"{preset}.json").resolve()
     raw = _read_json_object(path, "run preset")
-    if raw.get("schema_version") != 1:
-        raise ValueError("run preset schema_version must equal 1")
+    if raw.get("schema_version") != 2:
+        raise ValueError("run preset schema_version must equal 2")
     name = _required_string(raw, "name", "run preset")
     if name != preset:
         raise ValueError(f"run preset name {name!r} does not match {preset!r}")
@@ -177,16 +190,51 @@ def load_run_envelope(
     token_policy = raw.get("max_tokens")
     if token_policy != "profile":
         token_policy = _positive_integer(token_policy, "run preset max_tokens")
-    allow_network = raw.get("allow_network")
-    if not isinstance(allow_network, bool):
-        raise ValueError("run preset allow_network must be true or false")
+    if "allow_network" in raw:
+        raise ValueError(
+            "run preset must not define allow_network; select an execution profile"
+        )
 
     return RunEnvelope(
         name=name,
         max_turns=_positive_integer(raw.get("max_turns"), "run preset max_turns"),
         max_tokens=token_policy,
         max_usd=_non_negative_float(raw.get("max_usd"), "run preset max_usd"),
+        path=path,
+    )
+
+
+def load_execution_profile(
+    name: str,
+    execution_profiles_directory: Path = DEFAULT_EXECUTION_PROFILES_DIRECTORY,
+) -> ExecutionProfile:
+    if not _SAFE_ID.fullmatch(name):
+        raise ValueError("execution profile name contains unsupported characters")
+    path = (execution_profiles_directory / f"{name}.json").resolve()
+    raw = _read_json_object(path, "execution profile")
+    if raw.get("schema_version") != 1:
+        raise ValueError("execution profile schema_version must equal 1")
+    profile_name = _required_string(raw, "name", "execution profile")
+    if profile_name != name:
+        raise ValueError(
+            f"execution profile name {profile_name!r} does not match {name!r}"
+        )
+    allow_network = raw.get("allow_network")
+    if not isinstance(allow_network, bool):
+        raise ValueError("execution profile allow_network must be true or false")
+    canonical = raw.get("canonical")
+    if not isinstance(canonical, bool):
+        raise ValueError("execution profile canonical must be true or false")
+    if allow_network and canonical:
+        raise ValueError(
+            "execution profile with allow_network=true must set canonical=false"
+        )
+
+    return ExecutionProfile(
+        name=profile_name,
         allow_network=allow_network,
+        canonical=canonical,
+        description=_required_string(raw, "description", "execution profile"),
         path=path,
     )
 
@@ -230,6 +278,15 @@ def list_run_envelopes(
     return envelopes
 
 
+def list_execution_profiles(
+    execution_profiles_directory: Path = DEFAULT_EXECUTION_PROFILES_DIRECTORY,
+) -> list[ExecutionProfile]:
+    return [
+        load_execution_profile(path.stem, execution_profiles_directory)
+        for path in sorted(execution_profiles_directory.glob("*.json"))
+    ]
+
+
 def list_prompt_fragments(
     prompts_directory: Path = DEFAULT_PROMPTS_DIRECTORY,
 ) -> list[PromptFragment]:
@@ -243,6 +300,8 @@ def _default_jobs_dir(
     benchmark: dict[str, Any],
     engine_id: str,
     preset: str,
+    execution_profile: str,
+    dependency_cache_enabled: bool,
     now: datetime,
 ) -> Path:
     datasets = benchmark.get("datasets")
@@ -255,10 +314,24 @@ def _default_jobs_dir(
     dataset_slug = _safe_slug(dataset_name, "benchmark dataset name")
     task_slug = _safe_slug(tasks[0], "benchmark task name")
     stamp = now.strftime("%Y%m%d-%H%M%S")
-    return Path("jobs") / dataset_slug / f"{task_slug}-gapmeter-{engine_id}-{preset}-{stamp}"
+    cache_suffix = "-local-cache" if dependency_cache_enabled else ""
+    return (
+        Path("jobs")
+        / dataset_slug
+        / (
+            f"{task_slug}-gapmeter-{engine_id}-{preset}-{execution_profile}"
+            f"{cache_suffix}-{stamp}"
+        )
+    )
 
 
-def _job_name(benchmark: dict[str, Any], engine_id: str, preset: str) -> str:
+def _job_name(
+    benchmark: dict[str, Any],
+    engine_id: str,
+    preset: str,
+    execution_profile: str,
+    dependency_cache_enabled: bool,
+) -> str:
     datasets = benchmark.get("datasets")
     if not isinstance(datasets, list) or len(datasets) != 1 or not isinstance(datasets[0], dict):
         raise ValueError("benchmark must contain exactly one dataset")
@@ -268,7 +341,11 @@ def _job_name(benchmark: dict[str, Any], engine_id: str, preset: str) -> str:
         raise ValueError("benchmark dataset must contain exactly one task_name")
     dataset_slug = _safe_slug(dataset_name, "benchmark dataset name")
     task_slug = _safe_slug(tasks[0], "benchmark task name")
-    return f"gapmeter-{dataset_slug}-{task_slug}-{engine_id}-{preset}"
+    cache_suffix = "-local-cache" if dependency_cache_enabled else ""
+    return (
+        f"gapmeter-{dataset_slug}-{task_slug}-{engine_id}-{preset}-"
+        f"{execution_profile}{cache_suffix}"
+    )
 
 
 def _safe_slug(value: str, label: str) -> str:
@@ -285,13 +362,14 @@ def resolve_run(
     benchmark_path: Path = DEFAULT_BENCHMARK,
     profiles_directory: Path = DEFAULT_PROFILES_DIRECTORY,
     presets_directory: Path = DEFAULT_PRESETS_DIRECTORY,
+    execution_profiles_directory: Path = DEFAULT_EXECUTION_PROFILES_DIRECTORY,
+    execution_profile: str = "contained",
     prompts_directory: Path = DEFAULT_PROMPTS_DIRECTORY,
     prompt_fragments: tuple[str, ...] = (),
     jobs_dir: Path | None = None,
     max_turns: int | None = None,
     max_tokens: int | str | None = None,
     max_usd: float | None = None,
-    allow_network: bool | None = None,
     dependency_cache_dir: Path | None = None,
     task_name: str | None = None,
     now: datetime | None = None,
@@ -313,6 +391,10 @@ def resolve_run(
 
     profile = load_engine_profile(engine_id, profiles_directory)
     envelope = load_run_envelope(preset, presets_directory)
+    execution = load_execution_profile(
+        execution_profile,
+        execution_profiles_directory,
+    )
     loaded_prompt_fragments = tuple(
         load_prompt_fragment(name, prompts_directory) for name in prompt_fragments
     )
@@ -329,19 +411,25 @@ def resolve_run(
     resolved_usd = envelope.max_usd if max_usd is None else _non_negative_float(
         max_usd, "max_usd"
     )
-    resolved_network = envelope.allow_network if allow_network is None else allow_network
-    if not isinstance(resolved_network, bool):
-        raise ValueError("allow_network must be true or false")
 
     selected_jobs_dir = jobs_dir or _default_jobs_dir(
         benchmark,
         engine_id,
         preset,
+        execution.name,
+        dependency_cache_dir is not None,
         now or datetime.now(),
     )
     resolved = deepcopy(benchmark)
+    cache_provenance: dict[str, Any] = {
+        "mode": DEPENDENCY_CACHE_DISABLED,
+        "canonical": True,
+        "writable": False,
+        "scope": "trial-local",
+    }
     if dependency_cache_dir is not None:
         cache_source = dependency_cache_dir.expanduser().resolve()
+        python_cache_source = dependency_python_cache_path(cache_source)
         environment = resolved.get("environment")
         if not isinstance(environment, dict):
             raise ValueError("benchmark environment must be a JSON object")
@@ -385,19 +473,35 @@ def resolve_run(
             },
             {
                 "type": "bind",
-                "source": str(dependency_python_cache_path(cache_source)),
+                "source": str(python_cache_source),
                 "target": DEPENDENCY_PYTHON_CONTAINER_PATH,
                 "bind": {"create_host_path": False},
             },
         ]
-    resolved["job_name"] = _job_name(resolved, engine_id, preset)
+        cache_provenance = {
+            "mode": DEPENDENCY_CACHE_SHARED_WRITABLE_LOCAL,
+            "canonical": False,
+            "writable": True,
+            "scope": "host-shared-across-trials",
+            "package_source": str(cache_source),
+            "package_target": DEPENDENCY_CACHE_CONTAINER_PATH,
+            "python_source": str(python_cache_source),
+            "python_target": DEPENDENCY_PYTHON_CONTAINER_PATH,
+        }
+    resolved["job_name"] = _job_name(
+        resolved,
+        engine_id,
+        preset,
+        execution.name,
+        dependency_cache_dir is not None,
+    )
     resolved["jobs_dir"] = str(selected_jobs_dir)
     agent_kwargs: dict[str, Any] = {
         "engine_id": profile.id,
         "max_turns": resolved_turns,
         "max_tokens": resolved_tokens,
         "max_usd": resolved_usd,
-        "allow_network": resolved_network,
+        "allow_network": execution.allow_network,
     }
     if loaded_prompt_fragments:
         agent_kwargs["system_prompt_fragments"] = [
@@ -418,11 +522,60 @@ def resolve_run(
             },
         }
     ]
+    datasets = resolved["datasets"]
+    dataset = datasets[0]
+    provenance: dict[str, Any] = {
+        "schema_version": 1,
+        "canonical_environment": (
+            execution.canonical and cache_provenance["canonical"]
+        ),
+        "benchmark": {
+            "path": str(benchmark_path),
+            "dataset": dataset["name"],
+            "dataset_ref": dataset.get("ref"),
+            "task": dataset["task_names"][0],
+        },
+        "engine": {
+            "id": profile.id,
+            "profile_path": str(profile.path),
+            "provider_model": profile.harbor_model,
+        },
+        "budget": {
+            "preset": envelope.name,
+            "preset_path": str(envelope.path),
+            "max_turns": resolved_turns,
+            "max_tokens": resolved_tokens,
+            "max_usd": resolved_usd,
+        },
+        "execution": {
+            "profile": execution.name,
+            "profile_path": str(execution.path),
+            "canonical": execution.canonical,
+            "description": execution.description,
+            "agent_network": {
+                "allow_network": execution.allow_network,
+                "mode": "enabled" if execution.allow_network else "command-policy-deny",
+                "enforcement": "gapmeter-command-policy",
+                "container_egress": {
+                    "status": "unknown-to-gapmeter",
+                    "policy_source": "harbor-task-environment",
+                    "controlled_by_gapmeter": False,
+                },
+            },
+        },
+        "dependency_cache": cache_provenance,
+        "prompt_fragments": [
+            {"name": fragment.name, "sha256": fragment.sha256}
+            for fragment in loaded_prompt_fragments
+        ],
+    }
     return ResolvedRun(
         benchmark_path=benchmark_path,
         profile=profile,
         envelope=envelope,
+        execution=execution,
         prompt_fragments=loaded_prompt_fragments,
         jobs_dir=selected_jobs_dir,
         config=resolved,
+        provenance=provenance,
     )

@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "name": "networked",
+  "allow_network": true,
+  "canonical": false,
+  "description": "Allow network-oriented commands for local capability work; results are noncanonical."
+}

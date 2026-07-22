@@ -1,0 +1,7 @@
+{
+  "schema_version": 1,
+  "name": "contained",
+  "allow_network": false,
+  "canonical": true,
+  "description": "Deny network-oriented commands through Gapmeter policy; this is not container egress isolation."
+}
