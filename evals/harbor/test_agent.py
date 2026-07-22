@@ -71,8 +71,12 @@ class AdapterFixture:
         self.artifacts = root / "dist"
         self.binary = self.artifacts / "linux-x64" / "gapmeter"
         self.manifest = self.artifacts / "linux-x64" / "manifest.json"
+        self.uv_binary = self.artifacts / "linux-x64" / "uv"
+        self.uv_manifest = self.artifacts / "linux-x64" / "uv-manifest.json"
         self.arm_binary = self.artifacts / "linux-arm64" / "gapmeter"
         self.arm_manifest = self.artifacts / "linux-arm64" / "manifest.json"
+        self.arm_uv_binary = self.artifacts / "linux-arm64" / "uv"
+        self.arm_uv_manifest = self.artifacts / "linux-arm64" / "uv-manifest.json"
         self.profiles = root / "profiles"
         self.profile = self.profiles / "claude-haiku.toml"
         self.logs = root / "logs"
@@ -83,12 +87,28 @@ class AdapterFixture:
             target="bun-linux-x64",
             architecture="x86_64",
         )
+        self._write_uv_artifact(
+            self.uv_binary,
+            self.uv_manifest,
+            content=b"fixture x86-64 uv executable",
+            target="x86_64-unknown-linux-gnu",
+            architecture="x86_64",
+            archive_sha256="66ad1822dd9cf96694b95c24f25bc05cff417a65351464da01682a91796d1f2b",
+        )
         self._write_artifact(
             self.arm_binary,
             self.arm_manifest,
             content=b"fixture aarch64 linux executable",
             target="bun-linux-arm64",
             architecture="aarch64",
+        )
+        self._write_uv_artifact(
+            self.arm_uv_binary,
+            self.arm_uv_manifest,
+            content=b"fixture aarch64 uv executable",
+            target="aarch64-unknown-linux-gnu",
+            architecture="aarch64",
+            archive_sha256="382c342735ff29f8ba4574d88e39bca798bcbac50bff6742710ca9cd8143e7d2",
         )
         self.profiles.mkdir()
         self.set_api_key_environment("ANTHROPIC_API_KEY")
@@ -138,6 +158,38 @@ class AdapterFixture:
             encoding="utf-8",
         )
 
+    def _write_uv_artifact(
+        self,
+        binary: Path,
+        manifest: Path,
+        *,
+        content: bytes,
+        target: str,
+        architecture: str,
+        archive_sha256: str,
+    ) -> None:
+        binary.write_bytes(content)
+        digest = hashlib.sha256(content).hexdigest()
+        manifest.write_text(
+            json.dumps(
+                {
+                    "schemaVersion": 1,
+                    "artifact": "uv",
+                    "version": "0.9.28",
+                    "sha256": digest,
+                    "target": target,
+                    "platform": "linux",
+                    "architecture": architecture,
+                    "libc": "glibc",
+                    "source": {
+                        "url": f"https://github.com/astral-sh/uv/releases/download/0.9.28/uv-{target}.tar.gz",
+                        "archiveSha256": archive_sha256,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
     def agent(self, *, auto_artifacts: bool = False, **overrides: Any) -> GapmeterAgent:
         options: dict[str, Any] = {
             "logs_dir": self.logs,
@@ -169,13 +221,27 @@ class GapmeterAgentTests(unittest.IsolatedAsyncioTestCase):
     def test_validates_model_and_binary_provenance(self) -> None:
         agent = self.fixture.agent()
         self.assertEqual(agent.name(), "gapmeter")
-        self.assertEqual(agent.version(), f"0.1.0+{'a' * 12}.{hashlib.sha256(self.fixture.binary.read_bytes()).hexdigest()[:12]}")
+        artifact_digest = hashlib.sha256(
+            "\n".join(
+                [
+                    f"x86_64:gapmeter:{hashlib.sha256(self.fixture.binary.read_bytes()).hexdigest()}",
+                    f"x86_64:uv:{hashlib.sha256(self.fixture.uv_binary.read_bytes()).hexdigest()}",
+                ]
+            ).encode("utf-8")
+        ).hexdigest()
+        self.assertEqual(agent.version(), f"0.1.0+{'a' * 12}.{artifact_digest[:12]}")
 
         with self.assertRaisesRegex(ValueError, "does not match profile model"):
             self.fixture.agent(model_name="anthropic/not-the-profile-model")
 
+        original_binary = self.fixture.binary.read_bytes()
         self.fixture.binary.write_bytes(b"changed")
         with self.assertRaisesRegex(ValueError, "does not match its build manifest"):
+            self.fixture.agent()
+
+        self.fixture.binary.write_bytes(original_binary)
+        self.fixture.uv_binary.write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "uv executable does not match its build manifest"):
             self.fixture.agent()
 
     def test_distinguishes_provider_provenance_from_wire_adapter(self) -> None:
@@ -213,6 +279,9 @@ class GapmeterAgentTests(unittest.IsolatedAsyncioTestCase):
             {
                 "/installed-agent/gapmeter",
                 "/installed-agent/build-manifest.json",
+                "/installed-agent/libexec/uv-real",
+                "/installed-agent/uv-manifest.json",
+                "/installed-agent/bin/uv",
                 "/installed-agent/run-gapmeter.sh",
                 "/installed-agent/install-runtime.sh",
                 "/installed-agent/profiles/claude-haiku.toml",
@@ -221,8 +290,12 @@ class GapmeterAgentTests(unittest.IsolatedAsyncioTestCase):
         commands = "\n".join(item["command"] for item in environment.commands)
         self.assertIn("/installed-agent/install-runtime.sh", commands)
         self.assertIn("unset ANTHROPIC_API_KEY", commands)
+        self.assertIn("GAPMETER_UV_PATH=/installed-agent/libexec/uv-real", commands)
+        self.assertIn("GAPMETER_UV_SHA256=", commands)
         self.assertIn("sha256sum /installed-agent/gapmeter", commands)
         self.assertIn("/installed-agent/gapmeter --version", commands)
+        self.assertIn("sha256sum /installed-agent/libexec/uv-real", commands)
+        self.assertIn("/installed-agent/libexec/uv-real --version", commands)
         serialized = json.dumps(environment.commands)
         self.assertNotIn("test-secret-must-not-be-logged", serialized)
         self.assertTrue(
@@ -237,14 +310,26 @@ class GapmeterAgentTests(unittest.IsolatedAsyncioTestCase):
         arm_environment = FakeEnvironment(architecture="arm64")
         await arm_agent.install(arm_environment)  # type: ignore[arg-type]
         arm_upload = next(source for source, target in arm_environment.uploads if target == "/installed-agent/gapmeter")
+        arm_uv_upload = next(
+            source
+            for source, target in arm_environment.uploads
+            if target == "/installed-agent/libexec/uv-real"
+        )
         self.assertEqual(arm_upload, self.fixture.arm_binary.resolve())
+        self.assertEqual(arm_uv_upload, self.fixture.arm_uv_binary.resolve())
         self.assertEqual(arm_agent.build_manifest["architecture"], "aarch64")
 
         x64_agent = self.fixture.agent(auto_artifacts=True)
         x64_environment = FakeEnvironment(architecture="amd64")
         await x64_agent.install(x64_environment)  # type: ignore[arg-type]
         x64_upload = next(source for source, target in x64_environment.uploads if target == "/installed-agent/gapmeter")
+        x64_uv_upload = next(
+            source
+            for source, target in x64_environment.uploads
+            if target == "/installed-agent/libexec/uv-real"
+        )
         self.assertEqual(x64_upload, self.fixture.binary.resolve())
+        self.assertEqual(x64_uv_upload, self.fixture.uv_binary.resolve())
         self.assertEqual(x64_agent.build_manifest["architecture"], "x86_64")
 
     async def test_rejects_an_unsupported_container_architecture(self) -> None:
@@ -384,6 +469,12 @@ class GapmeterAgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(context.metadata["gapmeter"]["runId"], "01KTEST")  # type: ignore[index]
         self.assertTrue(context.metadata["gapmeter"]["artifactsComplete"])  # type: ignore[index]
         self.assertEqual(context.metadata["gapmeter"]["runtimeManifest"], "runtime.json")  # type: ignore[index]
+        self.assertEqual(context.metadata["gapmeter"]["uvManifest"], "uv-manifest.json")  # type: ignore[index]
+        self.assertEqual(context.metadata["gapmeter"]["uvVersion"], "0.9.28")  # type: ignore[index]
+        self.assertEqual(
+            context.metadata["gapmeter"]["uvSha256"],  # type: ignore[index]
+            hashlib.sha256(self.fixture.uv_binary.read_bytes()).hexdigest(),
+        )
 
     def test_incomplete_failure_logs_do_not_invent_accounting_or_mask_the_launch_error(self) -> None:
         agent = self.fixture.agent()
@@ -398,13 +489,28 @@ class GapmeterAgentTests(unittest.IsolatedAsyncioTestCase):
 
     def test_launcher_scrubs_git_and_uses_an_argument_array(self) -> None:
         launcher = (Path(__file__).parent / "run-gapmeter.sh").read_text(encoding="utf-8")
+        subprocess.run(["bash", "-n", Path(__file__).parent / "run-gapmeter.sh"], check=True)
         self.assertIn("unset ANTHROPIC_API_KEY", launcher)
         self.assertIn("core.hooksPath=/dev/null", launcher)
         self.assertIn("commit --quiet --allow-empty --no-verify", launcher)
         self.assertIn('command+=(-- "${instruction}")', launcher)
         self.assertIn('command+=(--system-prompt-fragment', launcher)
         self.assertIn("${effective_exit} -eq 3", launcher)
+        self.assertRegex(
+            launcher,
+            r'(?s)if \[\[ "\$\{GAPMETER_HARBOR_ALLOW_NETWORK:-false\}" == true \]\]; then.*?export PATH="\$\{agent_root\}/bin:\$\{PATH\}".*?fi',
+        )
+        self.assertIn('rm -rf -- "${uv_cache_root}" "${uv_python_root}"', launcher)
         self.assertNotIn("eval ", launcher)
+
+    def test_uv_launcher_isolated_state_and_execs_the_pinned_binary(self) -> None:
+        launcher_path = Path(__file__).parent / "run-uv.sh"
+        subprocess.run(["bash", "-n", launcher_path], check=True)
+        launcher = launcher_path.read_text(encoding="utf-8")
+        self.assertIn('readonly uv_real="/installed-agent/libexec/uv-real"', launcher)
+        self.assertIn('export UV_CACHE_DIR="${agent_logs}/uv-cache"', launcher)
+        self.assertIn('export UV_PYTHON_INSTALL_DIR="${agent_logs}/uv-python"', launcher)
+        self.assertIn('exec "${uv_real}" "$@"', launcher)
 
     def test_runtime_installer_provisions_python_without_exposing_provider_keys(self) -> None:
         installer_path = Path(__file__).parent / "install-runtime.sh"
@@ -414,6 +520,10 @@ class GapmeterAgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("missing_packages+=(python3)", installer)
         self.assertIn("apt-get install -y --no-install-recommends", installer)
         self.assertIn("apk add --no-cache", installer)
+        self.assertIn("GAPMETER_UV_PATH", installer)
+        self.assertIn("GAPMETER_UV_SHA256", installer)
+        self.assertIn('subprocess.check_output([uv_path, "--version"]', installer)
+        self.assertIn("hashlib.sha256(Path(uv_path).read_bytes())", installer)
         self.assertIn("/logs/agent/runtime.json", installer)
         self.assertNotIn("ANTHROPIC_API_KEY", installer)
 

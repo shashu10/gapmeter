@@ -26,13 +26,26 @@ _REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 _DEFAULT_ARTIFACTS_DIRECTORY = Path("dist")
 _DEFAULT_PROFILES = Path("profiles")
 _LAUNCHER = Path(__file__).with_name("run-gapmeter.sh")
+_UV_LAUNCHER = Path(__file__).with_name("run-uv.sh")
 _RUNTIME_INSTALLER = Path(__file__).with_name("install-runtime.sh")
+_PINNED_UV_VERSION = "0.9.28"
+_UV_RELEASE_BASE = f"https://github.com/astral-sh/uv/releases/download/{_PINNED_UV_VERSION}"
 _ENGINE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 _ENVIRONMENT_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _NORMAL_EXIT_CODES = frozenset({0, 3})
 _SUPPORTED_BUILDS = {
-    "x86_64": ("linux-x64", "bun-linux-x64"),
-    "aarch64": ("linux-arm64", "bun-linux-arm64"),
+    "x86_64": (
+        "linux-x64",
+        "bun-linux-x64",
+        "x86_64-unknown-linux-gnu",
+        "66ad1822dd9cf96694b95c24f25bc05cff417a65351464da01682a91796d1f2b",
+    ),
+    "aarch64": (
+        "linux-arm64",
+        "bun-linux-arm64",
+        "aarch64-unknown-linux-gnu",
+        "382c342735ff29f8ba4574d88e39bca798bcbac50bff6742710ca9cd8143e7d2",
+    ),
 }
 _CONTAINER_ARCHITECTURES = {
     "x86_64": "x86_64",
@@ -48,6 +61,9 @@ class _LinuxArtifact:
     binary_path: Path
     manifest_path: Path
     manifest: dict[str, Any]
+    uv_binary_path: Path
+    uv_manifest_path: Path
+    uv_manifest: dict[str, Any]
 
 
 @dataclass(frozen=True)
@@ -121,9 +137,13 @@ def _required_string(mapping: dict[str, Any], key: str, label: str) -> str:
 
 
 def _load_linux_artifact(binary_path: Path, manifest_path: Path) -> _LinuxArtifact:
+    uv_binary_path = binary_path.with_name("uv")
+    uv_manifest_path = manifest_path.with_name("uv-manifest.json")
     for path, label in (
         (binary_path, "Linux executable"),
         (manifest_path, "Linux build manifest"),
+        (uv_binary_path, "uv executable"),
+        (uv_manifest_path, "uv build manifest"),
     ):
         if not path.is_file():
             raise ValueError(f"{label} does not exist: {path}")
@@ -139,7 +159,9 @@ def _load_linux_artifact(binary_path: Path, manifest_path: Path) -> _LinuxArtifa
     architecture = manifest.get("architecture")
     if architecture not in _SUPPORTED_BUILDS:
         raise ValueError(f"Linux build manifest has unsupported architecture: {architecture!r}")
-    _, expected_target = _SUPPORTED_BUILDS[architecture]
+    _, expected_target, expected_uv_target, expected_uv_archive_digest = _SUPPORTED_BUILDS[
+        architecture
+    ]
     if manifest.get("target") != expected_target:
         raise ValueError(
             f"Linux build manifest target must be {expected_target} for {architecture}"
@@ -151,11 +173,41 @@ def _load_linux_artifact(binary_path: Path, manifest_path: Path) -> _LinuxArtifa
     if _sha256(binary_path) != expected_digest:
         raise ValueError("Linux executable does not match its build manifest")
 
+    uv_manifest = _read_json_object(uv_manifest_path, "uv build manifest")
+    if uv_manifest.get("schemaVersion") != 1:
+        raise ValueError("uv build manifest schemaVersion must equal 1")
+    if uv_manifest.get("artifact") != "uv":
+        raise ValueError("uv build manifest does not describe uv")
+    if uv_manifest.get("version") != _PINNED_UV_VERSION:
+        raise ValueError(f"uv build manifest version must be {_PINNED_UV_VERSION}")
+    if uv_manifest.get("platform") != "linux" or uv_manifest.get("libc") != "glibc":
+        raise ValueError("uv build manifest must describe a glibc Linux executable")
+    if uv_manifest.get("architecture") != architecture:
+        raise ValueError("uv build manifest architecture does not match Gapmeter")
+    if uv_manifest.get("target") != expected_uv_target:
+        raise ValueError(
+            f"uv build manifest target must be {expected_uv_target} for {architecture}"
+        )
+    uv_source = uv_manifest.get("source")
+    expected_uv_url = f"{_UV_RELEASE_BASE}/uv-{expected_uv_target}.tar.gz"
+    if not isinstance(uv_source, dict) or uv_source.get("url") != expected_uv_url:
+        raise ValueError("uv build manifest source URL does not match the pinned release")
+    if uv_source.get("archiveSha256") != expected_uv_archive_digest:
+        raise ValueError("uv build manifest archive sha256 does not match the pinned release")
+    expected_uv_digest = _required_string(uv_manifest, "sha256", "uv build manifest")
+    if not re.fullmatch(r"[a-f0-9]{64}", expected_uv_digest):
+        raise ValueError("uv build manifest has an invalid sha256")
+    if _sha256(uv_binary_path) != expected_uv_digest:
+        raise ValueError("uv executable does not match its build manifest")
+
     return _LinuxArtifact(
         architecture=architecture,
         binary_path=binary_path,
         manifest_path=manifest_path,
         manifest=manifest,
+        uv_binary_path=uv_binary_path,
+        uv_manifest_path=uv_manifest_path,
+        uv_manifest=uv_manifest,
     )
 
 
@@ -182,14 +234,15 @@ def _artifact_version(artifacts: dict[str, _LinuxArtifact]) -> str:
         if candidate != provenance:
             raise ValueError("Linux build manifests do not share the same build provenance")
 
-    if len(artifacts) == 1:
-        digest = str(first["sha256"])
-    else:
-        digests = "\n".join(
-            f"{architecture}:{artifacts[architecture].manifest['sha256']}"
-            for architecture in sorted(artifacts)
+    digests = "\n".join(
+        line
+        for architecture in sorted(artifacts)
+        for line in (
+            f"{architecture}:gapmeter:{artifacts[architecture].manifest['sha256']}",
+            f"{architecture}:uv:{artifacts[architecture].uv_manifest['sha256']}",
         )
-        digest = hashlib.sha256(digests.encode("utf-8")).hexdigest()
+    )
+    digest = hashlib.sha256(digests.encode("utf-8")).hexdigest()
     version = f"{package_version}+{commit[:12]}.{digest[:12]}"
     if dirty:
         version += ".dirty"
@@ -295,7 +348,7 @@ class GapmeterAgent(BaseInstalledAgent):
                 artifacts_directory,
                 _DEFAULT_ARTIFACTS_DIRECTORY,
             )
-            for architecture, (directory_name, _) in _SUPPORTED_BUILDS.items():
+            for architecture, (directory_name, _, _, _) in _SUPPORTED_BUILDS.items():
                 artifact = _load_linux_artifact(
                     artifacts_root / directory_name / "gapmeter",
                     artifacts_root / directory_name / "manifest.json",
@@ -309,12 +362,16 @@ class GapmeterAgent(BaseInstalledAgent):
         self.binary_path = initial_artifact.binary_path
         self.manifest_path = initial_artifact.manifest_path
         self.build_manifest = initial_artifact.manifest
+        self.uv_binary_path = initial_artifact.uv_binary_path
+        self.uv_manifest_path = initial_artifact.uv_manifest_path
+        self.uv_manifest = initial_artifact.uv_manifest
         self.profiles_directory = _resolve_local_path(profiles_directory, _DEFAULT_PROFILES)
         self.profile_path = (self.profiles_directory / f"{engine_id}.toml").resolve()
 
         for path, label in (
             (self.profile_path, "engine profile"),
             (_LAUNCHER, "Harbor launcher"),
+            (_UV_LAUNCHER, "Harbor uv launcher"),
             (_RUNTIME_INSTALLER, "Harbor runtime installer"),
         ):
             if not path.is_file():
@@ -390,24 +447,37 @@ class GapmeterAgent(BaseInstalledAgent):
         self.binary_path = artifact.binary_path
         self.manifest_path = artifact.manifest_path
         self.build_manifest = artifact.manifest
+        self.uv_binary_path = artifact.uv_binary_path
+        self.uv_manifest_path = artifact.uv_manifest_path
+        self.uv_manifest = artifact.uv_manifest
 
-        await environment.upload_file(self.binary_path, "/installed-agent/gapmeter")
-        await environment.upload_file(self.manifest_path, "/installed-agent/build-manifest.json")
-        await environment.upload_file(_LAUNCHER, "/installed-agent/run-gapmeter.sh")
-        await environment.upload_file(_RUNTIME_INSTALLER, "/installed-agent/install-runtime.sh")
         await self.exec_as_root(
             environment,
-            command=f"mkdir -p /installed-agent/profiles /logs/agent && chmod 0777 /logs/agent",
+            command=(
+                "mkdir -p /installed-agent/bin /installed-agent/libexec "
+                "/installed-agent/profiles /logs/agent && chmod 0777 /logs/agent"
+            ),
         )
+        await environment.upload_file(self.binary_path, "/installed-agent/gapmeter")
+        await environment.upload_file(self.manifest_path, "/installed-agent/build-manifest.json")
+        await environment.upload_file(self.uv_binary_path, "/installed-agent/libexec/uv-real")
+        await environment.upload_file(self.uv_manifest_path, "/installed-agent/uv-manifest.json")
+        await environment.upload_file(_UV_LAUNCHER, "/installed-agent/bin/uv")
+        await environment.upload_file(_LAUNCHER, "/installed-agent/run-gapmeter.sh")
+        await environment.upload_file(_RUNTIME_INSTALLER, "/installed-agent/install-runtime.sh")
         await environment.upload_file(
             self.profile_path,
             f"/installed-agent/profiles/{self.engine_id}.toml",
         )
 
+        expected_uv_digest = shlex.quote(str(self.uv_manifest["sha256"]))
         await self.exec_as_root(
             environment,
             command=(
                 f"set -euo pipefail; unset {shlex.quote(self.api_key_environment)}; "
+                "export GAPMETER_UV_PATH=/installed-agent/libexec/uv-real; "
+                f"export GAPMETER_UV_SHA256={expected_uv_digest}; "
+                "chmod 0755 /installed-agent/libexec/uv-real; "
                 "chmod 0755 /installed-agent/install-runtime.sh; "
                 "/installed-agent/install-runtime.sh"
             ),
@@ -417,17 +487,23 @@ class GapmeterAgent(BaseInstalledAgent):
         expected_version = shlex.quote(
             _required_string(self.build_manifest, "packageVersion", "Linux build manifest")
         )
+        expected_uv_version = shlex.quote(f"uv {_PINNED_UV_VERSION}")
         await self.exec_as_root(
             environment,
             command=(
                 "set -euo pipefail; "
-                "chmod 0755 /installed-agent/gapmeter /installed-agent/run-gapmeter.sh; "
+                "chmod 0755 /installed-agent/gapmeter /installed-agent/run-gapmeter.sh "
+                "/installed-agent/bin/uv /installed-agent/libexec/uv-real; "
                 f"test \"$(sha256sum /installed-agent/gapmeter | cut -d' ' -f1)\" = {expected_digest}; "
                 f"test \"$(/installed-agent/gapmeter --version)\" = {expected_version}; "
+                f"test \"$(sha256sum /installed-agent/libexec/uv-real | cut -d' ' -f1)\" = {expected_uv_digest}; "
+                f"test \"$(/installed-agent/libexec/uv-real --version)\" = {expected_uv_version}; "
                 "cp /installed-agent/build-manifest.json /logs/agent/build-manifest.json; "
+                "cp /installed-agent/uv-manifest.json /logs/agent/uv-manifest.json; "
                 "chmod 0644 /installed-agent/build-manifest.json "
+                "/installed-agent/uv-manifest.json "
                 f"/installed-agent/profiles/{shlex.quote(self.engine_id)}.toml "
-                "/logs/agent/build-manifest.json"
+                "/logs/agent/build-manifest.json /logs/agent/uv-manifest.json"
             ),
         )
 
@@ -505,6 +581,8 @@ class GapmeterAgent(BaseInstalledAgent):
                 "status": "adapter_error",
                 "accountingAvailable": False,
                 "binarySha256": self.build_manifest["sha256"],
+                "uvSha256": self.uv_manifest["sha256"],
+                "uvVersion": self.uv_manifest["version"],
             }
             context.metadata = metadata
             return
@@ -550,7 +628,10 @@ class GapmeterAgent(BaseInstalledAgent):
             "adapterExitCode": adapter_exit_code,
             "artifactsComplete": artifacts_complete,
             "binarySha256": self.build_manifest["sha256"],
+            "uvSha256": self.uv_manifest["sha256"],
+            "uvVersion": self.uv_manifest["version"],
             "buildManifest": "build-manifest.json",
+            "uvManifest": "uv-manifest.json",
             "runtimeManifest": "runtime.json",
             "workspaceBundle": "workspace.bundle",
             "workspaceInitialArchive": "workspace-initial.tar.gz",

@@ -15,6 +15,8 @@ readonly status_path="${logs_root}/run-status.json"
 readonly initial_archive_path="${logs_root}/workspace-initial.tar.gz"
 readonly final_archive_path="${logs_root}/workspace-final.tar.gz"
 readonly bundle_path="${logs_root}/workspace.bundle"
+readonly uv_cache_root="${logs_root}/uv-cache"
+readonly uv_python_root="${logs_root}/uv-python"
 
 gapmeter_exit=70
 artifacts_complete=true
@@ -56,6 +58,7 @@ finalize() {
   fi
 
   rm -f -- "${bundle_tmp}" "${archive_tmp}"
+  rm -rf -- "${uv_cache_root}" "${uv_python_root}"
   if git_safe -C "${workspace}" rev-parse --verify --quiet HEAD >/dev/null 2>&1; then
     if git_safe -C "${workspace}" bundle create "${bundle_tmp}" --all >>"${stderr_path}" 2>&1; then
       mv -f -- "${bundle_tmp}" "${bundle_path}"
@@ -93,6 +96,7 @@ mkdir -p -- "${workspace}" "${logs_root}" "${data_root}"
 : >"${stderr_path}"
 rm -f -- "${summary_path}" "${status_path}" "${bundle_path}" \
   "${initial_archive_path}" "${final_archive_path}"
+rm -rf -- "${uv_cache_root}" "${uv_python_root}"
 
 if ! command -v git >/dev/null 2>&1; then
   record_error "Git is required in the task image"
@@ -186,6 +190,11 @@ if [[ -n "${GAPMETER_HARBOR_MAX_TOKENS:-}" ]]; then
   command+=(--max-tokens "${GAPMETER_HARBOR_MAX_TOKENS}")
 fi
 if [[ "${GAPMETER_HARBOR_ALLOW_NETWORK:-false}" == true ]]; then
+  if [[ ! -x "${agent_root}/bin/uv" ]]; then
+    record_error "the staged uv launcher is missing or not executable"
+    exit 69
+  fi
+  export PATH="${agent_root}/bin:${PATH}"
   command+=(--allow-network)
 fi
 if [[ -r "${agent_root}/system-prompt-fragments.md" ]]; then

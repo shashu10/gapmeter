@@ -5,6 +5,15 @@
 # receives a fresh container and must be provisioned there.
 set -euo pipefail
 
+if [[ -z "${GAPMETER_UV_PATH:-}" || ! -x "${GAPMETER_UV_PATH}" ]]; then
+  printf 'gapmeter-harbor: the staged uv executable is unavailable\n' >&2
+  exit 69
+fi
+if [[ ! "${GAPMETER_UV_SHA256:-}" =~ ^[a-f0-9]{64}$ ]]; then
+  printf 'gapmeter-harbor: the staged uv digest is invalid\n' >&2
+  exit 69
+fi
+
 missing_packages=()
 command -v git >/dev/null 2>&1 || missing_packages+=(git)
 command -v python3 >/dev/null 2>&1 || missing_packages+=(python3)
@@ -42,10 +51,18 @@ for required_command in git python3 tar sha256sum; do
 done
 
 python3 - <<'PY' >/logs/agent/runtime.json
+import hashlib
 import json
+import os
 import platform
 import subprocess
 import sys
+from pathlib import Path
+
+uv_path = os.environ["GAPMETER_UV_PATH"]
+uv_sha256 = hashlib.sha256(Path(uv_path).read_bytes()).hexdigest()
+if uv_sha256 != os.environ["GAPMETER_UV_SHA256"]:
+    raise SystemExit("gapmeter-harbor: staged uv sha256 does not match its manifest")
 
 json.dump(
     {
@@ -55,6 +72,11 @@ json.dump(
         "python": platform.python_version(),
         "pythonExecutable": sys.executable,
         "system": platform.system(),
+        "uv": {
+            "executable": uv_path,
+            "sha256": uv_sha256,
+            "version": subprocess.check_output([uv_path, "--version"], text=True).strip(),
+        },
     },
     sys.stdout,
     sort_keys=True,

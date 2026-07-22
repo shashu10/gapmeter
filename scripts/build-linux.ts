@@ -1,11 +1,13 @@
 #!/usr/bin/env bun
 
 import { createHash } from "node:crypto";
-import { chmod, mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { resolve } from "node:path";
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
 
 export const ELF_MACHINE_X86_64 = 62 as const;
 export const ELF_MACHINE_AARCH64 = 183 as const;
+export const UV_VERSION = "0.9.28" as const;
 
 export const LINUX_BUILDS = [
   {
@@ -14,6 +16,8 @@ export const LINUX_BUILDS = [
     architecture: "x86_64",
     elfMachine: ELF_MACHINE_X86_64,
     elfMachineName: "x86-64",
+    uvTarget: "x86_64-unknown-linux-gnu",
+    uvArchiveSha256: "66ad1822dd9cf96694b95c24f25bc05cff417a65351464da01682a91796d1f2b",
   },
   {
     target: "bun-linux-arm64",
@@ -21,6 +25,8 @@ export const LINUX_BUILDS = [
     architecture: "aarch64",
     elfMachine: ELF_MACHINE_AARCH64,
     elfMachineName: "AArch64",
+    uvTarget: "aarch64-unknown-linux-gnu",
+    uvArchiveSha256: "382c342735ff29f8ba4574d88e39bca798bcbac50bff6742710ca9cd8143e7d2",
   },
 ] as const;
 
@@ -55,6 +61,8 @@ export interface LinuxBuildPaths {
   outputDirectory: string;
   artifactPath: string;
   manifestPath: string;
+  uvArtifactPath: string;
+  uvManifestPath: string;
 }
 
 export function linuxBuildPaths(build: LinuxBuild): LinuxBuildPaths {
@@ -63,6 +71,8 @@ export function linuxBuildPaths(build: LinuxBuild): LinuxBuildPaths {
     outputDirectory,
     artifactPath: resolve(outputDirectory, "gapmeter"),
     manifestPath: resolve(outputDirectory, "manifest.json"),
+    uvArtifactPath: resolve(outputDirectory, "uv"),
+    uvManifestPath: resolve(outputDirectory, "uv-manifest.json"),
   };
 }
 
@@ -70,6 +80,21 @@ export const linuxArtifactPath = linuxBuildPaths(LINUX_BUILDS[0]).artifactPath;
 export const linuxManifestPath = linuxBuildPaths(LINUX_BUILDS[0]).manifestPath;
 export const linuxArm64ArtifactPath = linuxBuildPaths(LINUX_BUILDS[1]).artifactPath;
 export const linuxArm64ManifestPath = linuxBuildPaths(LINUX_BUILDS[1]).manifestPath;
+
+export interface UvBuildManifest {
+  schemaVersion: 1;
+  artifact: "uv";
+  version: typeof UV_VERSION;
+  sha256: string;
+  platform: "linux";
+  architecture: LinuxArchitecture;
+  libc: "glibc";
+  target: LinuxBuild["uvTarget"];
+  source: {
+    url: string;
+    archiveSha256: string;
+  };
+}
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
@@ -101,6 +126,10 @@ export function assertLinuxArm64Elf(bytes: Uint8Array): void {
 
 export function sha256(bytes: Uint8Array): string {
   return createHash("sha256").update(bytes).digest("hex");
+}
+
+function uvArchiveUrl(build: LinuxBuild): string {
+  return `https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-${build.uvTarget}.tar.gz`;
 }
 
 async function gitOutput(...args: string[]): Promise<string> {
@@ -217,6 +246,126 @@ export async function verifyLinuxArtifact(
   return manifest;
 }
 
+export function assertUvBuildManifest(
+  value: unknown,
+  build: LinuxBuild,
+): asserts value is UvBuildManifest {
+  assert(typeof value === "object" && value !== null, "uv manifest must be an object");
+  const manifest = value as Partial<UvBuildManifest>;
+  assert(manifest.schemaVersion === 1, "uv manifest schema version is unsupported");
+  assert(manifest.artifact === "uv", "uv manifest artifact is not uv");
+  assert(manifest.version === UV_VERSION, `uv manifest version is not ${UV_VERSION}`);
+  assert(manifest.platform === "linux", "uv manifest platform is not linux");
+  assert(
+    manifest.architecture === build.architecture,
+    `uv manifest architecture is not ${build.architecture}`,
+  );
+  assert(manifest.libc === "glibc", "uv manifest libc is not glibc");
+  assert(manifest.target === build.uvTarget, `uv manifest target is not ${build.uvTarget}`);
+  assert(
+    typeof manifest.sha256 === "string" && /^[a-f0-9]{64}$/.test(manifest.sha256),
+    "uv manifest sha256 is invalid",
+  );
+  assert(
+    typeof manifest.source === "object" && manifest.source !== null,
+    "uv manifest source provenance is missing",
+  );
+  assert(manifest.source.url === uvArchiveUrl(build), "uv manifest source URL is invalid");
+  assert(
+    manifest.source.archiveSha256 === build.uvArchiveSha256,
+    "uv manifest archive sha256 is invalid",
+  );
+}
+
+export async function verifyUvArtifact(build: LinuxBuild): Promise<UvBuildManifest> {
+  const paths = linuxBuildPaths(build);
+  const [artifactBuffer, manifestText] = await Promise.all([
+    readFile(paths.uvArtifactPath),
+    readFile(paths.uvManifestPath, "utf8"),
+  ]);
+  const artifact = new Uint8Array(
+    artifactBuffer.buffer,
+    artifactBuffer.byteOffset,
+    artifactBuffer.byteLength,
+  );
+  assertLinuxElf(artifact, build);
+
+  const manifest: unknown = JSON.parse(manifestText);
+  assertUvBuildManifest(manifest, build);
+  assert(sha256(artifact) === manifest.sha256, "uv executable sha256 does not match manifest");
+  return manifest;
+}
+
+async function ensureUvArtifact(build: LinuxBuild): Promise<void> {
+  const paths = linuxBuildPaths(build);
+  try {
+    await verifyUvArtifact(build);
+    return;
+  } catch {
+    await Promise.all([
+      rm(paths.uvArtifactPath, { force: true }),
+      rm(paths.uvManifestPath, { force: true }),
+    ]);
+  }
+
+  const temporaryDirectory = await mkdtemp(join(tmpdir(), "gapmeter-uv-build-"));
+  try {
+    const sourceUrl = uvArchiveUrl(build);
+    const response = await fetch(sourceUrl);
+    assert(response.ok, `could not download uv ${UV_VERSION}: HTTP ${response.status}`);
+    const archive = new Uint8Array(await response.arrayBuffer());
+    assert(
+      sha256(archive) === build.uvArchiveSha256,
+      `downloaded uv ${UV_VERSION} archive sha256 does not match the pinned digest`,
+    );
+
+    const archivePath = join(temporaryDirectory, "uv.tar.gz");
+    await writeFile(archivePath, archive);
+    const extractor = Bun.spawn(["tar", "-xzf", archivePath, "-C", temporaryDirectory], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const [exitCode, stderr] = await Promise.all([
+      extractor.exited,
+      new Response(extractor.stderr).text(),
+    ]);
+    if (exitCode !== 0) {
+      throw new Error(`could not extract uv ${UV_VERSION}: ${stderr.trim()}`);
+    }
+
+    const extractedBuffer = await readFile(
+      join(temporaryDirectory, `uv-${build.uvTarget}`, "uv"),
+    );
+    const extracted = new Uint8Array(
+      extractedBuffer.buffer,
+      extractedBuffer.byteOffset,
+      extractedBuffer.byteLength,
+    );
+    assertLinuxElf(extracted, build);
+    await mkdir(paths.outputDirectory, { recursive: true });
+    await writeFile(paths.uvArtifactPath, extracted);
+    await chmod(paths.uvArtifactPath, 0o755);
+
+    const manifest: UvBuildManifest = {
+      schemaVersion: 1,
+      artifact: "uv",
+      version: UV_VERSION,
+      sha256: sha256(extracted),
+      platform: "linux",
+      architecture: build.architecture,
+      libc: "glibc",
+      target: build.uvTarget,
+      source: {
+        url: sourceUrl,
+        archiveSha256: build.uvArchiveSha256,
+      },
+    };
+    await writeFile(paths.uvManifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+  } finally {
+    await rm(temporaryDirectory, { recursive: true, force: true });
+  }
+}
+
 async function compileLinuxArtifact(build: LinuxBuild): Promise<void> {
   const paths = linuxBuildPaths(build);
   await mkdir(paths.outputDirectory, { recursive: true });
@@ -263,6 +412,7 @@ async function main(): Promise<void> {
     // repeatable across developer machines and CI workers.
     for (const build of LINUX_BUILDS) {
       await compileLinuxArtifact(build);
+      await ensureUvArtifact(build);
     }
   }
 
@@ -270,6 +420,10 @@ async function main(): Promise<void> {
     const manifest = await verifyLinuxArtifact(build);
     process.stdout.write(
       `Verified ${manifest.artifact} (${manifest.target}, sha256 ${manifest.sha256})\n`,
+    );
+    const uvManifest = await verifyUvArtifact(build);
+    process.stdout.write(
+      `Verified ${uvManifest.artifact} ${uvManifest.version} (${uvManifest.target}, sha256 ${uvManifest.sha256})\n`,
     );
   }
 }

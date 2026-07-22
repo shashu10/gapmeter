@@ -3,14 +3,17 @@ import {
   ELF_MACHINE_AARCH64,
   ELF_MACHINE_X86_64,
   LINUX_BUILDS,
+  UV_VERSION,
   assertLinuxArm64Elf,
   assertLinuxBuildManifest,
   assertLinuxElf,
   assertLinuxX64Elf,
+  assertUvBuildManifest,
   linuxBuildPaths,
   sha256,
   type LinuxBuild,
   type LinuxBuildManifest,
+  type UvBuildManifest,
 } from "../scripts/build-linux.ts";
 
 function elfHeader(options: { bits?: number; endianness?: number; machine?: number } = {}): Uint8Array {
@@ -41,6 +44,23 @@ function manifestFor(build: LinuxBuild): LinuxBuildManifest {
   };
 }
 
+function uvManifestFor(build: LinuxBuild): UvBuildManifest {
+  return {
+    schemaVersion: 1,
+    artifact: "uv",
+    version: UV_VERSION,
+    sha256: "d".repeat(64),
+    platform: "linux",
+    architecture: build.architecture,
+    libc: "glibc",
+    target: build.uvTarget,
+    source: {
+      url: `https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-${build.uvTarget}.tar.gz`,
+      archiveSha256: build.uvArchiveSha256,
+    },
+  };
+}
+
 describe("Linux executable packaging", () => {
   test("declares deterministic x86-64 and AArch64 output locations", () => {
     expect(LINUX_BUILDS.map(({ target, outputDirectoryName, architecture, elfMachine }) => ({
@@ -65,6 +85,10 @@ describe("Linux executable packaging", () => {
 
     expect(linuxBuildPaths(LINUX_BUILDS[0]).artifactPath).toEndWith("/dist/linux-x64/gapmeter");
     expect(linuxBuildPaths(LINUX_BUILDS[1]).artifactPath).toEndWith("/dist/linux-arm64/gapmeter");
+    expect(linuxBuildPaths(LINUX_BUILDS[0]).uvArtifactPath).toEndWith("/dist/linux-x64/uv");
+    expect(linuxBuildPaths(LINUX_BUILDS[1]).uvManifestPath).toEndWith(
+      "/dist/linux-arm64/uv-manifest.json",
+    );
   });
 
   test("accepts the correct ELF machine for each target", () => {
@@ -109,6 +133,22 @@ describe("Linux executable packaging", () => {
     invalidProvenance.git.commit = "not-a-commit";
     expect(() => assertLinuxBuildManifest(invalidProvenance, LINUX_BUILDS[1])).toThrow(
       "manifest git commit is invalid",
+    );
+  });
+
+  test("pins uv source provenance and architecture in a separate manifest", () => {
+    for (const build of LINUX_BUILDS) {
+      expect(() => assertUvBuildManifest(uvManifestFor(build), build)).not.toThrow();
+    }
+
+    expect(() => assertUvBuildManifest(uvManifestFor(LINUX_BUILDS[0]), LINUX_BUILDS[1])).toThrow(
+      "uv manifest architecture is not aarch64",
+    );
+
+    const changedArchive = uvManifestFor(LINUX_BUILDS[0]);
+    changedArchive.source.archiveSha256 = "e".repeat(64);
+    expect(() => assertUvBuildManifest(changedArchive, LINUX_BUILDS[0])).toThrow(
+      "uv manifest archive sha256 is invalid",
     );
   });
 
