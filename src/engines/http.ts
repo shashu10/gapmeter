@@ -14,7 +14,7 @@ export interface ServerSentEvent {
   data: string;
 }
 
-interface JsonPostOptions {
+export interface JsonPostOptions {
   engineId: string;
   endpoint: string;
   body: unknown;
@@ -23,7 +23,10 @@ interface JsonPostOptions {
   signal?: AbortSignal;
   secrets?: ReadonlyArray<string | undefined>;
   transportRetry?: TransportRetryOptions;
+  /** Called before retrying a transport error to reset partial stream accumulators. */
+  onRetry?: (attempt: number, error: EngineTransportError) => void;
 }
+
 
 export interface TransportRetryOptions {
   /** Total attempts, including the initial request. Defaults to 3. */
@@ -382,19 +385,21 @@ export async function* fetchServerSentEvents(
       if (options.signal?.aborted) {
         throw options.signal.reason ?? error;
       }
-      // Once a stream has produced an event, replaying the request could
-      // duplicate provider work and produce an invalid accumulated response.
+      const canReset = options.onRetry !== undefined || !emitted;
       const shouldRetry = error instanceof EngineTransportError
-        && !emitted
+        && canReset
         && attempt < retry.maxAttempts;
       if (!shouldRetry) {
-        if (error instanceof EngineTransportError && !emitted) {
+        if (error instanceof EngineTransportError && canReset) {
           throw exhaustedTransportError(error, attempt);
         }
         throw error;
       }
 
-      const delayMs = retry.baseDelayMs * (2 ** (attempt - 1));
+      options.onRetry?.(attempt, error);
+      const backoff = retry.baseDelayMs * (2 ** (attempt - 1));
+      const jitter = Math.floor(Math.random() * Math.min(backoff, 200));
+      const delayMs = backoff + jitter;
       await waitForRetry(delayMs, options.signal);
     }
   }

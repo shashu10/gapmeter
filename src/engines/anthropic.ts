@@ -293,6 +293,13 @@ async function fetchAnthropicStream(options: {
     fetch: options.fetch,
     signal: options.signal,
     secrets: [options.apiKey],
+    onRetry: () => {
+      message = undefined;
+      content.length = 0;
+      openBlocks.clear();
+      toolInputJson.clear();
+      sawMessageStop = false;
+    },
   })) {
     let eventValue: unknown;
     try {

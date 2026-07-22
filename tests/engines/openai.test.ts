@@ -493,4 +493,46 @@ describe("OpenAI Chat Completions adapter", () => {
     });
     expect(Array.isArray(response.raw)).toBe(true);
   });
+
+  test("reconnects cleanly after mid-stream transport drop without duplicating chunks", async () => {
+    let attempts = 0;
+    const engine = new OpenAIChatCompletionsEngine({
+      id: "openai-stream-retry",
+      model: "grok-4.5",
+      baseUrl: "https://openai.test/v1/",
+      apiKey: "secret",
+      stream: true,
+      fetch: async () => {
+        attempts += 1;
+        if (attempts === 1) {
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                const text = `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "Partial text " } }] })}\n\n`;
+                controller.enqueue(new TextEncoder().encode(text));
+                controller.error(new TypeError("The socket connection was closed unexpectedly"));
+              },
+            }),
+            { headers: { "content-type": "text/event-stream" } },
+          );
+        }
+        return openAISseResponse([
+          { choices: [{ index: 0, finish_reason: null, delta: { content: "Complete response" } }] },
+          { choices: [{ index: 0, finish_reason: "stop", delta: {} }] },
+          { choices: [], usage: { prompt_tokens: 10, completion_tokens: 5 } },
+          "[DONE]",
+        ]);
+      },
+    });
+
+    const response = await engine.chat({
+      system: "System prompt",
+      messages: [{ role: "user", content: "Hello" }],
+      tools: [],
+      params: {},
+    });
+
+    expect(attempts).toBe(2);
+    expect(response.text).toBe("Complete response");
+  });
 });

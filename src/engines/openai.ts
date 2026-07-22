@@ -129,7 +129,19 @@ async function fetchOpenAIStream(options: {
   let usage: z.infer<typeof OpenAIUsageSchema> | undefined;
   let finishReason: string | null | undefined;
 
-  for await (const event of fetchServerSentEvents(options)) {
+  for await (
+    const event of fetchServerSentEvents({
+      ...options,
+      onRetry: () => {
+        chunks.length = 0;
+        content.length = 0;
+        reasoningContent.length = 0;
+        toolCalls.clear();
+        usage = undefined;
+        finishReason = undefined;
+      },
+    })
+  ) {
     if (event.data.trim() === "[DONE]") continue;
 
     let raw: unknown;

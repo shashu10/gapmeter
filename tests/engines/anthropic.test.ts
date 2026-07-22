@@ -725,4 +725,55 @@ describe("Anthropic Messages adapter", () => {
     expect(response.text).toBe("Fallback complete.");
     expect(response.stopReason).toBe("stop");
   });
+
+  test("reconnects cleanly after mid-stream transport drop without duplicating content", async () => {
+    let attempts = 0;
+    const engine = new AnthropicMessagesEngine({
+      id: "anthropic-stream-retry",
+      model: "claude-sonnet-5",
+      baseUrl: "https://anthropic.test/v1/",
+      apiKey: "secret",
+      stream: true,
+      fetch: async () => {
+        attempts += 1;
+        if (attempts === 1) {
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                const chunk1 = `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { id: "msg_1", type: "message", role: "assistant", model: "claude-sonnet-5", content: [], stop_reason: null, usage: { input_tokens: 10, output_tokens: 0 } } })}\n\n`;
+                const chunk2 = `event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })}\n\n`;
+                const chunk3 = `event: content_block_delta\ndata: ${JSON.stringify({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Partial " } })}\n\n`;
+                controller.enqueue(new TextEncoder().encode(chunk1 + chunk2 + chunk3));
+                controller.error(new TypeError("The socket connection was closed unexpectedly"));
+              },
+            }),
+            { headers: { "content-type": "text/event-stream" } },
+          );
+        }
+
+        const events = [
+          { type: "message_start", message: { id: "msg_1", type: "message", role: "assistant", model: "claude-sonnet-5", content: [], stop_reason: null, usage: { input_tokens: 10, output_tokens: 0 } } },
+          { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+          { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Complete answer" } },
+          { type: "content_block_stop", index: 0 },
+          { type: "message_delta", delta: { stop_reason: "end_turn" }, usage: { output_tokens: 5 } },
+          { type: "message_stop" },
+        ];
+        const payload = events
+          .map((item) => `event: ${item.type}\ndata: ${JSON.stringify(item)}\n\n`)
+          .join("");
+        return new Response(payload, { headers: { "content-type": "text/event-stream" } });
+      },
+    });
+
+    const response = await engine.chat({
+      system: "Be helpful",
+      messages: [{ role: "user", content: "Hello" }],
+      tools: [],
+      params: {},
+    });
+
+    expect(attempts).toBe(2);
+    expect(response.text).toBe("Complete answer");
+  });
 });

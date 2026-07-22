@@ -5,7 +5,7 @@ import {
   EngineResponseError,
   EngineTransportError,
 } from "../../src/engines/errors.ts";
-import { fetchJson } from "../../src/engines/http.ts";
+import { fetchJson, fetchServerSentEvents } from "../../src/engines/http.ts";
 import type { FetchLike } from "../../src/engines/types.ts";
 
 function options(fetch: FetchLike) {
@@ -80,5 +80,43 @@ describe("engine HTTP transport retry", () => {
 
     await expect(pending).rejects.toThrow("cancelled");
     expect(calls).toBe(1);
+  });
+
+  test("invokes onRetry and retries fetchServerSentEvents when socket drops mid-stream", async () => {
+    let calls = 0;
+    let retries = 0;
+    const events: string[] = [];
+
+    const stream = fetchServerSentEvents({
+      ...options(async () => {
+        calls += 1;
+        if (calls === 1) {
+          return new Response(
+            new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode("data: first\n\n"));
+                controller.error(new TypeError("socket connection closed unexpectedly"));
+              },
+            }),
+            { headers: { "content-type": "text/event-stream" } },
+          );
+        }
+        return new Response("data: second\n\n", {
+          headers: { "content-type": "text/event-stream" },
+        });
+      }),
+      onRetry: () => {
+        retries += 1;
+        events.length = 0;
+      },
+    });
+
+    for await (const event of stream) {
+      events.push(event.data);
+    }
+
+    expect(calls).toBe(2);
+    expect(retries).toBe(1);
+    expect(events).toEqual(["second"]);
   });
 });
