@@ -7,6 +7,7 @@ import {
 import {
   COMMENT_AWARE_V12_STRATEGY,
   COMMAND_VALIDATION_V7_STRATEGY,
+  EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY,
   LEGACY_WORKSPACE_PROGRESS_STRATEGY,
   MATERIAL_DELIVERABLE_V10_STRATEGY,
   PATH_CONSTRAINED_V8_STRATEGY,
@@ -234,7 +235,8 @@ function recordedOrchestrationConfig(
 ): WorkspaceProgressConfig | undefined {
   const value = recordValue(resolvedConfig.orchestration);
   return (
-    value?.strategy === WORKSPACE_PROGRESS_STRATEGY
+    value?.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
+    || value?.strategy === WORKSPACE_PROGRESS_STRATEGY
     || value?.strategy === TREE_VERIFIED_V13_STRATEGY
     || value?.strategy === COMMENT_AWARE_V12_STRATEGY
     || value?.strategy === PERIODIC_MATERIAL_V11_STRATEGY

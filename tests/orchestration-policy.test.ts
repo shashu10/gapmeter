@@ -27,6 +27,7 @@ import { readTraceFile, semanticEvent } from "../src/kernel/trace.ts";
 import {
   COMMENT_AWARE_V12_STRATEGY,
   COMMAND_VALIDATION_V7_STRATEGY,
+  EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY,
   LEGACY_WORKSPACE_PROGRESS_STRATEGY,
   MATERIAL_DELIVERABLE_V10_STRATEGY,
   PATH_CONSTRAINED_V8_STRATEGY,
@@ -191,6 +192,14 @@ function v14Config(overrides: Partial<WorkspaceProgressConfig> = {}): WorkspaceP
   return {
     ...v13Config(),
     strategy: WORKSPACE_PROGRESS_STRATEGY,
+    ...overrides,
+  };
+}
+
+function v15Config(overrides: Partial<WorkspaceProgressConfig> = {}): WorkspaceProgressConfig {
+  return {
+    ...v14Config(),
+    strategy: EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY,
     ...overrides,
   };
 }
@@ -727,6 +736,57 @@ describe("workspace-progress orchestration policy", () => {
       phase: "work",
       requireCommandPositionValidationEvidence: true,
     });
+  });
+
+  test("v15 preserves successful validation while opening bounded unresolved-completion recovery", () => {
+    const policy = new WorkspaceProgressOrchestrationPolicy(v15Config());
+    const finalResponse = policy.decide(policyContext({
+      requiredDeliverablesSatisfied: true,
+      requiredDeliverablePaths: ["eval.scm"],
+      affirmativeValidationCompleted: true,
+      finalizationInterventions: 0,
+      tools: [
+        { name: "bash", progressRole: "possible_workspace_write" },
+        { name: "write_file", progressRole: "direct_workspace_write" },
+      ],
+    }), EMPTY_TRACE_READER);
+    expect(finalResponse).toMatchObject({
+      phase: "final_response",
+      toolMode: "none",
+      preserveValidationOnUnresolvedCompletion: true,
+    });
+
+    const recovery = policy.decide(policyContext({
+      requiredDeliverablesSatisfied: true,
+      requiredDeliverablePaths: ["eval.scm"],
+      affirmativeValidationCompleted: true,
+      finalizationInterventions: 1,
+      tools: [
+        { name: "bash", progressRole: "possible_workspace_write" },
+        { name: "write_file", progressRole: "direct_workspace_write" },
+      ],
+    }), EMPTY_TRACE_READER);
+    expect(recovery).toMatchObject({
+      action: "continue",
+      phase: "work",
+      reason: "completion_recovery",
+      toolMode: "auto",
+      finalResponseReserved: false,
+      preserveValidationOnUnresolvedCompletion: true,
+    });
+    expect(recovery.offeredToolNames).toBeUndefined();
+    expect(recovery.toolChoice).toBeUndefined();
+    expect(recovery.control).toContain("Prior affirmative validation remains valid");
+    expect(recovery.control).toContain("do not rerun an already passing broad suite");
+
+    const v14 = new WorkspaceProgressOrchestrationPolicy(v14Config()).decide(policyContext({
+      requiredDeliverablesSatisfied: true,
+      affirmativeValidationCompleted: true,
+      finalizationInterventions: 1,
+      tools: [{ name: "bash", progressRole: "possible_workspace_write" }],
+    }), EMPTY_TRACE_READER);
+    expect(v14).toMatchObject({ phase: "final_response", toolMode: "none" });
+    expect(v14.preserveValidationOnUnresolvedCompletion).toBeUndefined();
   });
 
   test("v8 constrains missing explicit paths without exhausting legacy interventions", () => {
@@ -2695,6 +2755,199 @@ describe("workspace-progress orchestration", () => {
     expect(replay.run).toMatchObject({ status: run.status, turns: run.turns, text: run.text });
     expect(engineCalls).toBe(15);
     expect(liveToolCalls).toBe(13);
+    expect((await readTraceFile(replay.tracePath)).map(semanticEvent)).toEqual(events.map(semanticEvent));
+  });
+
+  test("v15 reopens bounded tools after unresolved completion without discarding successful validation", async () => {
+    const dataDirectory = await temporaryDirectory("gapmeter-v15-completion-data-");
+    const replayDataDirectory = await temporaryDirectory("gapmeter-v15-completion-replay-");
+    const workspace = await temporaryDirectory("gapmeter-v15-completion-workspace-");
+    await initializeGitRepository(workspace);
+    const requests: ChatRequest[] = [];
+    let engineCalls = 0;
+    let liveToolCalls = 0;
+    const responses: ChatResponse[] = [
+      {
+        toolCalls: [{
+          name: "write_file",
+          argsJson: JSON.stringify({ path: "eval.scm", content: "(display 42)\n" }),
+          callId: "write",
+        }],
+        usage: { inputTokens: 10, outputTokens: 3 },
+        stopReason: "tool_use",
+        raw: { turn: 1 },
+      },
+      {
+        toolCalls: [{
+          name: "bash",
+          argsJson: JSON.stringify({ command: "python3 -c \"assert True\" # broad-pass" }),
+          callId: "broad-pass",
+        }],
+        usage: { inputTokens: 10, outputTokens: 3 },
+        stopReason: "tool_use",
+        raw: { turn: 2 },
+      },
+      {
+        text: "I still need to verify one explicit interface before I can finish.",
+        usage: { inputTokens: 10, outputTokens: 8 },
+        stopReason: "end_turn",
+        raw: { turn: 3 },
+      },
+      {
+        toolCalls: [{
+          name: "bash",
+          argsJson: JSON.stringify({ command: "python3 -c \"assert True\" # broken-command" }),
+          callId: "broken-command",
+        }],
+        usage: { inputTokens: 10, outputTokens: 3 },
+        stopReason: "tool_use",
+        raw: { turn: 4 },
+      },
+      {
+        toolCalls: [{
+          name: "bash",
+          argsJson: JSON.stringify({ command: "python3 -c \"assert True\" # excessive-stress" }),
+          callId: "excessive-stress",
+        }],
+        usage: { inputTokens: 10, outputTokens: 3 },
+        stopReason: "tool_use",
+        raw: { turn: 5 },
+      },
+      {
+        toolCalls: [{
+          name: "bash",
+          argsJson: JSON.stringify({ command: "python3 -c \"assert True\" # targeted-pass" }),
+          callId: "targeted-pass",
+        }],
+        usage: { inputTokens: 10, outputTokens: 3 },
+        stopReason: "tool_use",
+        raw: { turn: 6 },
+      },
+      {
+        text: "Created and validated eval.scm.",
+        usage: { inputTokens: 10, outputTokens: 5 },
+        stopReason: "end_turn",
+        raw: { turn: 7 },
+      },
+    ];
+    const engine: Engine = {
+      id: "v15-completion-script",
+      model: "v15-completion-script-1",
+      async chat(request): Promise<ChatResponse> {
+        requests.push(structuredClone(request));
+        const response = responses[engineCalls];
+        engineCalls += 1;
+        if (!response) throw new Error("Unexpected extra model call");
+        return response;
+      },
+    };
+    const writeTool = defineTool({
+      name: "write_file",
+      description: "Write a persistent workspace file.",
+      sideEffect: "workspace",
+      progressRole: "direct_workspace_write",
+      inputSchema: z.object({ path: z.string(), content: z.string() }).strict(),
+      execute: async (input, context) => {
+        liveToolCalls += 1;
+        await writeFile(join(context.workspace, input.path), input.content, "utf8");
+        return { output: `Wrote ${input.path}` };
+      },
+    });
+    const bashTool = defineTool({
+      name: "bash",
+      description: "Validate the requested deliverable.",
+      sideEffect: "none",
+      progressRole: "none",
+      inputSchema: z.object({ command: z.string() }).strict(),
+      execute: async (input) => {
+        liveToolCalls += 1;
+        if (input.command.includes("broken-command")) {
+          throw new Error("validation script used an unset variable");
+        }
+        if (input.command.includes("excessive-stress")) {
+          throw new Error("optional stress test exceeded a runtime guard");
+        }
+        return { output: "exit_code: 0\nstdout:\nALL_ASSERTIONS_PASSED\n" };
+      },
+    });
+    const orchestration = v15Config();
+    const instruction = "Write a file eval.scm that implements the requested evaluator.";
+    const session = await RunSession.create({
+      dataDirectory,
+      instruction,
+      engine: engine.id,
+      model: engine.model,
+      workspace,
+      resolvedConfig: {
+        params: { maxTokens: 1_000 },
+        limits: { maxTurns: 10 },
+        orchestration,
+      },
+    });
+    const tools = [bashTool, writeTool];
+    const checkpointManager = new GitCheckpointManager({
+      workspace,
+      runId: session.id,
+      dataDirectory,
+    });
+    const run = await new AgentRunner({
+      session,
+      engine,
+      tools,
+      workspace,
+      system: "Create and validate the requested workspace deliverable.",
+      instruction,
+      params: { maxTokens: 1_000 },
+      maxTurns: 10,
+      orchestration,
+      checkpointManager,
+    }).run();
+
+    expect(run).toMatchObject({
+      status: "completed",
+      turns: 7,
+      text: "Created and validated eval.scm.",
+    });
+    expect(engineCalls).toBe(7);
+    expect(liveToolCalls).toBe(5);
+    expect(requests[2]?.tools).toEqual([]);
+    expect(requests[3]?.tools.map((tool) => tool.name)).toEqual(["bash", "write_file"]);
+
+    const events = await readTraceFile(session.writer.path);
+    const requestsByPhase = events.filter(
+      (event): event is KernelEvent<EventPayload<"model.request">> => event.type === "model.request",
+    );
+    expect(requestsByPhase.map((event) => event.payload.orchestration?.phase)).toEqual([
+      "work",
+      "work",
+      "final_response",
+      "work",
+      "validate",
+      "validate",
+      "final_response",
+    ]);
+    const ends = turnEnds(events);
+    expect(ends[2]).toMatchObject({
+      stopReason: UNRESOLVED_COMPLETION_RESPONSE_STOP_REASON,
+      affirmativeValidationCompleted: true,
+      consecutiveValidationFailureTurns: 0,
+      finalizationInterventions: 1,
+    });
+    expect(ends.slice(3, 6).map((event) => event.consecutiveValidationFailureTurns)).toEqual([
+      1,
+      2,
+      0,
+    ]);
+    expect(ends[5]).toMatchObject({ affirmativeValidationCompleted: true });
+
+    const replay = await replayDeterministically({
+      sourceTracePath: session.writer.path,
+      targetDataDirectory: replayDataDirectory,
+      tools,
+    });
+    expect(replay.run).toMatchObject({ status: run.status, turns: run.turns, text: run.text });
+    expect(engineCalls).toBe(7);
+    expect(liveToolCalls).toBe(5);
     expect((await readTraceFile(replay.tracePath)).map(semanticEvent)).toEqual(events.map(semanticEvent));
   });
 

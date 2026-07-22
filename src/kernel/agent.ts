@@ -22,6 +22,7 @@ import { createToolIntentKey, ToolIntentLedger } from "../policies/tool.ts";
 import {
   COMMENT_AWARE_V12_STRATEGY,
   COMMAND_VALIDATION_V7_STRATEGY,
+  EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY,
   MATERIAL_DELIVERABLE_V10_STRATEGY,
   PATH_CONSTRAINED_V8_STRATEGY,
   PERIODIC_MATERIAL_V11_STRATEGY,
@@ -841,7 +842,8 @@ export class AgentRunner {
       || this.#options.orchestration?.strategy === PERIODIC_MATERIAL_V11_STRATEGY
       || this.#options.orchestration?.strategy === COMMENT_AWARE_V12_STRATEGY
       || this.#options.orchestration?.strategy === TREE_VERIFIED_V13_STRATEGY
-      || this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY;
+      || this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY
+      || this.#options.orchestration?.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY;
     const tracksRequestedDeliverables =
       this.#options.orchestration?.strategy === REQUESTED_DELIVERABLE_V5_STRATEGY
       || this.#options.orchestration?.strategy === VERIFIED_COMPLETION_V6_STRATEGY
@@ -852,7 +854,8 @@ export class AgentRunner {
       || this.#options.orchestration?.strategy === PERIODIC_MATERIAL_V11_STRATEGY
       || this.#options.orchestration?.strategy === COMMENT_AWARE_V12_STRATEGY
       || this.#options.orchestration?.strategy === TREE_VERIFIED_V13_STRATEGY
-      || this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY;
+      || this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY
+      || this.#options.orchestration?.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY;
     const tracksVerifiedCompletion =
       this.#options.orchestration?.strategy === VERIFIED_COMPLETION_V6_STRATEGY
       || this.#options.orchestration?.strategy === COMMAND_VALIDATION_V7_STRATEGY
@@ -862,22 +865,27 @@ export class AgentRunner {
       || this.#options.orchestration?.strategy === PERIODIC_MATERIAL_V11_STRATEGY
       || this.#options.orchestration?.strategy === COMMENT_AWARE_V12_STRATEGY
       || this.#options.orchestration?.strategy === TREE_VERIFIED_V13_STRATEGY
-      || this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY;
+      || this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY
+      || this.#options.orchestration?.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY;
     const requiresMaterialRequestedDeliverableProgress =
       this.#options.orchestration?.strategy === MATERIAL_DELIVERABLE_V10_STRATEGY
       || this.#options.orchestration?.strategy === PERIODIC_MATERIAL_V11_STRATEGY
       || this.#options.orchestration?.strategy === COMMENT_AWARE_V12_STRATEGY
       || this.#options.orchestration?.strategy === TREE_VERIFIED_V13_STRATEGY
-      || this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY;
+      || this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY
+      || this.#options.orchestration?.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY;
     const usesCommentAwarePlaceholderDetection =
       this.#options.orchestration?.strategy === COMMENT_AWARE_V12_STRATEGY
       || this.#options.orchestration?.strategy === TREE_VERIFIED_V13_STRATEGY
-      || this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY;
+      || this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY
+      || this.#options.orchestration?.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY;
     const requiresActualRequestedDeliverableChange =
       this.#options.orchestration?.strategy === TREE_VERIFIED_V13_STRATEGY
-      || this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY;
+      || this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY
+      || this.#options.orchestration?.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY;
     const rejectsAllCommentOnlyRequestedDeliverableContent =
-      this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY;
+      this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY
+      || this.#options.orchestration?.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY;
     const requestedDeliverables = tracksRequestedDeliverables
       ? extractRequestedDeliverables(this.#options.instruction, session.workspace)
       : [];
@@ -1090,6 +1098,12 @@ export class AgentRunner {
                   ...(orchestration.finalResponseReserved === undefined
                     ? {}
                     : { finalResponseReserved: orchestration.finalResponseReserved }),
+                  ...(orchestration.preserveValidationOnUnresolvedCompletion === undefined
+                    ? {}
+                    : {
+                        preserveValidationOnUnresolvedCompletion:
+                          orchestration.preserveValidationOnUnresolvedCompletion,
+                      }),
                   ...(orchestration.deferTextCompletionToFinalResponse === undefined
                     ? {}
                     : {
@@ -1313,7 +1327,11 @@ export class AgentRunner {
           )
         ) {
           consecutiveNoProgressTurns += 1;
-          consecutiveValidationFailureTurns += 1;
+          if (orchestration.preserveValidationOnUnresolvedCompletion === true) {
+            finalizationInterventions += 1;
+          } else {
+            consecutiveValidationFailureTurns += 1;
+          }
           messages.push({ role: "user", content: UNRESOLVED_COMPLETION_RESPONSE_FEEDBACK });
           await this.#endTurn(
             turn,

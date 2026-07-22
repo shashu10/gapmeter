@@ -312,7 +312,7 @@ describe("executeLocalRun", () => {
         charsPerToken: 3.6,
       },
       orchestration: {
-        strategy: "guarded_material_requested_path_progress_v14",
+        strategy: "evidence_preserving_completion_recovery_v15",
         completionRequiresWorkspaceChange: true,
         draftAfterNoProgressTurns: 2,
         draftAtUsdPct: 0.25,

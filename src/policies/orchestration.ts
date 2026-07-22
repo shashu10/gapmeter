@@ -15,6 +15,8 @@ export const PERIODIC_MATERIAL_V11_STRATEGY = "periodic_material_requested_path_
 export const COMMENT_AWARE_V12_STRATEGY = "comment_aware_periodic_requested_path_progress_v12" as const;
 export const TREE_VERIFIED_V13_STRATEGY = "tree_verified_periodic_requested_path_progress_v13" as const;
 export const WORKSPACE_PROGRESS_STRATEGY = "guarded_material_requested_path_progress_v14" as const;
+export const EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY =
+  "evidence_preserving_completion_recovery_v15" as const;
 
 export type WorkspaceProgressStrategy =
   | typeof LEGACY_WORKSPACE_PROGRESS_STRATEGY
@@ -30,7 +32,8 @@ export type WorkspaceProgressStrategy =
   | typeof PERIODIC_MATERIAL_V11_STRATEGY
   | typeof COMMENT_AWARE_V12_STRATEGY
   | typeof TREE_VERIFIED_V13_STRATEGY
-  | typeof WORKSPACE_PROGRESS_STRATEGY;
+  | typeof WORKSPACE_PROGRESS_STRATEGY
+  | typeof EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY;
 
 export interface WorkspaceProgressConfig {
   readonly strategy: WorkspaceProgressStrategy;
@@ -91,6 +94,7 @@ export interface OrchestrationPolicyDecision {
     | "validation_failure_retry"
     | "validation_failure_exhausted"
     | "validation_complete"
+    | "completion_recovery"
     | "final_response_reserve";
   readonly control: string;
   readonly requestMaxTokens?: number;
@@ -132,6 +136,8 @@ export interface OrchestrationPolicyDecision {
   readonly constrainRequestedDeliverablePaths?: readonly string[];
   /** v10: placeholder-only and auxiliary mutations do not reset requested-output progress. */
   readonly requireMaterialRequestedDeliverableProgress?: boolean;
+  /** v15: unresolved completion prose opens bounded tool recovery without invalidating prior validation. */
+  readonly preserveValidationOnUnresolvedCompletion?: boolean;
   readonly rejectTextCompletion: boolean;
   readonly countsAsFinalizationIntervention: boolean;
   readonly haltReason?: string;
@@ -176,6 +182,7 @@ function validateConfig(config: WorkspaceProgressConfig): void {
     && config.strategy !== COMMENT_AWARE_V12_STRATEGY
     && config.strategy !== TREE_VERIFIED_V13_STRATEGY
     && config.strategy !== WORKSPACE_PROGRESS_STRATEGY
+    && config.strategy !== EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
   ) {
     throw new TypeError(`Unsupported orchestration strategy: ${String(config.strategy)}`);
   }
@@ -211,6 +218,7 @@ function validateConfig(config: WorkspaceProgressConfig): void {
     || config.strategy === COMMENT_AWARE_V12_STRATEGY
     || config.strategy === TREE_VERIFIED_V13_STRATEGY
     || config.strategy === WORKSPACE_PROGRESS_STRATEGY
+    || config.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
   ) {
     if (
       typeof config.validationTurnsAfterMutation !== "number"
@@ -240,6 +248,7 @@ function validateConfig(config: WorkspaceProgressConfig): void {
     || config.strategy === COMMENT_AWARE_V12_STRATEGY
     || config.strategy === TREE_VERIFIED_V13_STRATEGY
     || config.strategy === WORKSPACE_PROGRESS_STRATEGY
+    || config.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
   ) {
     if (
       typeof config.validationMaxTokens !== "number"
@@ -324,16 +333,89 @@ export class WorkspaceProgressOrchestrationPolicy implements OrchestrationPolicy
       };
     }
     const decision = this.#decideV11(ctx);
-    if (
+    const guardedDecision = (
       this.#config.strategy === WORKSPACE_PROGRESS_STRATEGY
+      || this.#config.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
+    )
       && decision.toolMode === "direct_write_required"
-    ) {
+      ? {
+          ...decision,
+          control: `${decision.control}\nWRITE GUARD: a comment-only scratch note is not an implementation and will be rejected before it can replace the existing requested deliverable. Submit substantive deliverable content on this turn.`,
+        }
+      : decision;
+    if (this.#config.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY) {
+      return this.#decideV15(ctx, guardedDecision);
+    }
+    return guardedDecision;
+  }
+
+  #decideV15(
+    ctx: OrchestrationPolicyContext,
+    baseDecision: OrchestrationPolicyDecision,
+  ): OrchestrationPolicyDecision {
+    const recoveryPending = ctx.requiredDeliverablesSatisfied === true
+      && ctx.affirmativeValidationCompleted === true
+      && ctx.consecutiveValidationFailureTurns === 0
+      && ctx.finalizationInterventions > 0;
+    if (!recoveryPending) {
       return {
-        ...decision,
-        control: `${decision.control}\nWRITE GUARD: a comment-only scratch note is not an implementation and will be rejected before it can replace the existing requested deliverable. Submit substantive deliverable content on this turn.`,
+        ...baseDecision,
+        preserveValidationOnUnresolvedCompletion: true,
       };
     }
-    return decision;
+
+    const remainingTurns = Math.max(0, ctx.maxTurns - ctx.turn + 1);
+    const status = [
+      `Turn ${ctx.turn} of ${ctx.maxTurns}; ${remainingTurns} request(s) remain including this one.`,
+      spendText(ctx.runUsd, ctx.maxUsd),
+      "Requested deliverables remain satisfied: yes.",
+      "Prior affirmative validation remains valid because no requested deliverable changed.",
+      `Unresolved completion recoveries used: ${ctx.finalizationInterventions} of ${this.#config.maxFinalizationInterventions}.`,
+    ].join(" ");
+
+    if (ctx.finalizationInterventions > this.#config.maxFinalizationInterventions) {
+      return {
+        ...baseDecision,
+        action: "halt",
+        phase: "final_response",
+        reason: "repeated_no_progress",
+        control: status,
+        offeredToolNames: [],
+        toolChoice: "none",
+        toolMode: "none",
+        rejectTextCompletion: true,
+        preserveValidationOnUnresolvedCompletion: true,
+        haltReason:
+          `Completion remained unresolved after ${ctx.finalizationInterventions} bounded recovery attempts`,
+      };
+    }
+
+    const {
+      offeredToolNames: _offeredToolNames,
+      toolChoice: _toolChoice,
+      ...recoveryBase
+    } = baseDecision;
+    return {
+      ...recoveryBase,
+      action: "continue",
+      phase: "work",
+      reason: "completion_recovery",
+      control: `${status}\nCOMPLETION RECOVERY: the prior completion named unfinished work. You have one bounded tool-enabled turn to address only that specific gap. Make a correction if needed, or run the smallest decisive missing check; do not rerun an already passing broad suite or invent a stronger stress test. If no workspace or tool action is necessary, give a clean past-tense final response now.`,
+      requestMaxTokens: clampMaxTokens(ctx.baseMaxTokens, this.#config.validationMaxTokens!),
+      toolMode: "auto",
+      validationTurnsRemaining: 1,
+      finalResponseReserved: false,
+      deferTextCompletionToFinalResponse: false,
+      requireNonEmptyTextCompletion: false,
+      requireValidationEvidence: false,
+      rejectUnresolvedCompletion: true,
+      requireAffirmativeValidationEvidence: false,
+      rejectIncompleteCompletion: true,
+      completionRequiresAffirmativeValidation: false,
+      rejectTextCompletion: false,
+      countsAsFinalizationIntervention: false,
+      preserveValidationOnUnresolvedCompletion: true,
+    };
   }
 
   #decideV11(ctx: OrchestrationPolicyContext): OrchestrationPolicyDecision {
