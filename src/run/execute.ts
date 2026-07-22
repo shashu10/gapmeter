@@ -21,7 +21,7 @@ import type { EventPayload, KernelEvent } from "../kernel/events.ts";
 import { RunSession } from "../kernel/run.ts";
 import { readTraceFile } from "../kernel/trace.ts";
 import {
-  INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY,
+  ENVIRONMENT_BLOCKED_VALIDATION_V19_STRATEGY,
   type WorkspaceProgressConfig,
 } from "../policies/orchestration.ts";
 import { toolRegistry } from "../tools/registry.ts";
@@ -213,7 +213,7 @@ export function resolvedContextConfig(
 
 export function resolvedWorkspaceProgressConfig(): WorkspaceProgressConfig {
   return {
-    strategy: INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY,
+    strategy: ENVIRONMENT_BLOCKED_VALIDATION_V19_STRATEGY,
     completionRequiresWorkspaceChange: true,
     draftAfterNoProgressTurns: 2,
     draftAtUsdPct: 0.25,
@@ -225,6 +225,7 @@ export function resolvedWorkspaceProgressConfig(): WorkspaceProgressConfig {
     validationTurnsAfterMutation: 1,
     validationMaxTokens: 128_000,
     validationFailureRetries: 2,
+    validationEnvironmentBlockLimit: 2,
     emptyCompletionRetries: 1,
     finalResponseMaxTokens: 128_000,
   };

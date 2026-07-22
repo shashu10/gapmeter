@@ -117,6 +117,7 @@ export const PayloadSchemas = {
     workspaceDiffersFromBaseline: z.boolean().optional(),
     consecutiveNoProgressTurns: z.number().int().nonnegative().optional(),
     consecutiveValidationFailureTurns: z.number().int().nonnegative().optional(),
+    consecutiveValidationEnvironmentBlockTurns: z.number().int().nonnegative().optional(),
     requiredDeliverablesSatisfied: z.boolean().optional(),
     satisfiedDeliverablePaths: z.array(z.string()).optional(),
     affirmativeValidationCompleted: z.boolean().optional(),

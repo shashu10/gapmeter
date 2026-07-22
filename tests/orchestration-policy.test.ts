@@ -31,6 +31,7 @@ import {
   COMMENT_AWARE_V12_STRATEGY,
   COMMAND_VALIDATION_V7_STRATEGY,
   EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY,
+  ENVIRONMENT_BLOCKED_VALIDATION_V19_STRATEGY,
   INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY,
   LEGACY_WORKSPACE_PROGRESS_STRATEGY,
   MATERIAL_DELIVERABLE_V10_STRATEGY,
@@ -51,7 +52,7 @@ import {
   type WorkspaceProgressConfig,
 } from "../src/policies/orchestration.ts";
 import { EMPTY_TRACE_READER } from "../src/policies/types.ts";
-import { defineTool } from "../src/tools/types.ts";
+import { defineTool, ToolExecutionError } from "../src/tools/types.ts";
 
 const temporaryDirectories: string[] = [];
 
@@ -234,6 +235,15 @@ function v18Config(overrides: Partial<WorkspaceProgressConfig> = {}): WorkspaceP
   };
 }
 
+function v19Config(overrides: Partial<WorkspaceProgressConfig> = {}): WorkspaceProgressConfig {
+  return {
+    ...v18Config(),
+    strategy: ENVIRONMENT_BLOCKED_VALIDATION_V19_STRATEGY,
+    validationEnvironmentBlockLimit: 2,
+    ...overrides,
+  };
+}
+
 function policyContext(overrides: Partial<OrchestrationPolicyContext> = {}): OrchestrationPolicyContext {
   return {
     turn: 2,
@@ -242,6 +252,7 @@ function policyContext(overrides: Partial<OrchestrationPolicyContext> = {}): Orc
     maxUsd: 1,
     consecutiveNoProgressTurns: 0,
     consecutiveValidationFailureTurns: 0,
+    consecutiveValidationEnvironmentBlockTurns: 0,
     finalizationInterventions: 0,
     workspaceDiffersFromBaseline: true,
     baseMaxTokens: 1_000,
@@ -909,6 +920,52 @@ describe("workspace-progress orchestration policy", () => {
     expect(v17.requireIndependentPostMutationValidation).toBeUndefined();
     expect(v17.rejectOngoingActionCompletion).toBeUndefined();
     expect(v17.control).not.toContain("INDEPENDENT VALIDATION");
+  });
+
+  test("v19 reserves an honest completion after bounded environment-blocked validation", () => {
+    const context = policyContext({
+      requiredDeliverablesSatisfied: true,
+      requiredDeliverablePaths: ["parallel_linear.py"],
+      affirmativeValidationCompleted: false,
+      consecutiveValidationEnvironmentBlockTurns: 2,
+      tools: [{ name: "bash", progressRole: "possible_workspace_write" }],
+    });
+    const v19 = new WorkspaceProgressOrchestrationPolicy(v19Config()).decide(
+      context,
+      EMPTY_TRACE_READER,
+    );
+    expect(v19).toMatchObject({
+      action: "continue",
+      phase: "final_response",
+      reason: "validation_environment_blocked",
+      toolMode: "none",
+      offeredToolNames: [],
+      completionRequiresAffirmativeValidation: false,
+      classifyValidationEnvironmentBlockers: true,
+      allowUnvalidatedCompletionAfterEnvironmentBlock: true,
+    });
+    expect(v19.control).toContain("exact runtime validation was unavailable");
+    expect(v19.control).toContain("do not claim that tests passed");
+
+    const v18 = new WorkspaceProgressOrchestrationPolicy(v18Config()).decide(
+      context,
+      EMPTY_TRACE_READER,
+    );
+    expect(v18.phase).not.toBe("final_response");
+    expect(v18.classifyValidationEnvironmentBlockers).toBeUndefined();
+
+    const actualFailures = new WorkspaceProgressOrchestrationPolicy(v19Config()).decide(
+      {
+        ...context,
+        consecutiveValidationFailureTurns: 3,
+        consecutiveValidationEnvironmentBlockTurns: 0,
+      },
+      EMPTY_TRACE_READER,
+    );
+    expect(actualFailures).toMatchObject({
+      action: "halt",
+      reason: "validation_failure_exhausted",
+    });
   });
 
   test("v8 constrains missing explicit paths without exhausting legacy interventions", () => {
@@ -3460,6 +3517,153 @@ describe("workspace-progress orchestration", () => {
     expect(replay.run).toMatchObject({ status: run.status, turns: run.turns, text: run.text });
     expect(engineCalls).toBe(4);
     expect(liveToolCalls).toBe(2);
+    expect((await readTraceFile(replay.tracePath)).map(semanticEvent)).toEqual(events.map(semanticEvent));
+  });
+
+  test("v19 completes honestly after bounded environment-blocked validation and replays exactly", async () => {
+    const dataDirectory = await temporaryDirectory("gapmeter-v19-environment-data-");
+    const replayDataDirectory = await temporaryDirectory("gapmeter-v19-environment-replay-");
+    const workspace = await temporaryDirectory("gapmeter-v19-environment-workspace-");
+    await initializeGitRepository(workspace);
+    const requests: ChatRequest[] = [];
+    let engineCalls = 0;
+    let liveToolCalls = 0;
+    const responses: ChatResponse[] = [
+      {
+        toolCalls: [{
+          name: "bash",
+          argsJson: JSON.stringify({ command: "printf 'done\\n' > answer.txt" }),
+          callId: "write-answer",
+        }],
+        usage: { inputTokens: 10, outputTokens: 4 },
+        stopReason: "tool_use",
+        raw: { turn: 1 },
+      },
+      {
+        toolCalls: [{
+          name: "bash",
+          argsJson: JSON.stringify({ command: "python -c 'import required_runtime'" }),
+          callId: "missing-python-alias",
+        }],
+        usage: { inputTokens: 10, outputTokens: 4 },
+        stopReason: "tool_use",
+        raw: { turn: 2 },
+      },
+      {
+        toolCalls: [{
+          name: "bash",
+          argsJson: JSON.stringify({ command: "python3 -c 'import required_runtime'" }),
+          callId: "missing-dependency",
+        }],
+        usage: { inputTokens: 10, outputTokens: 4 },
+        stopReason: "tool_use",
+        raw: { turn: 3 },
+      },
+      {
+        text: "Created answer.txt. Exact runtime validation was unavailable because the dependency was absent.",
+        usage: { inputTokens: 10, outputTokens: 12 },
+        stopReason: "end_turn",
+        raw: { turn: 4 },
+      },
+    ];
+    const engine: Engine = {
+      id: "v19-environment-block-script",
+      model: "v19-environment-block-script-1",
+      async chat(request): Promise<ChatResponse> {
+        requests.push(structuredClone(request));
+        const response = responses[engineCalls];
+        engineCalls += 1;
+        if (!response) throw new Error("Unexpected extra model call");
+        return response;
+      },
+    };
+    const bashTool = defineTool({
+      name: "bash",
+      description: "Write or validate the requested deliverable.",
+      sideEffect: "workspace",
+      progressRole: "possible_workspace_write",
+      inputSchema: z.object({ command: z.string() }).strict(),
+      execute: async (input, context) => {
+        liveToolCalls += 1;
+        if (input.command.includes("answer.txt")) {
+          await writeFile(join(context.workspace, "answer.txt"), "done\n", "utf8");
+          return { output: "exit_code: 0\nstdout:\nupdated\n" };
+        }
+        if (input.command.startsWith("python ")) {
+          throw new ToolExecutionError("Shell command could not be invoked (exit 127)", {
+            failureClass: "not_found",
+            code: "BASH_COMMAND_NOT_FOUND",
+            output: "exit_code: 127\nstderr:\npython: command not found\n",
+          });
+        }
+        throw new ToolExecutionError("Shell command failed with exit code 1", {
+          failureClass: "semantic",
+          code: "BASH_NONZERO_EXIT",
+          output: "exit_code: 1\nstderr:\nModuleNotFoundError: No module named 'required_runtime'\n",
+        });
+      },
+    });
+    const orchestration = v19Config();
+    const instruction = "Write a file answer.txt containing exactly done followed by a newline.";
+    const session = await RunSession.create({
+      dataDirectory,
+      instruction,
+      engine: engine.id,
+      model: engine.model,
+      workspace,
+      resolvedConfig: {
+        params: { maxTokens: 1_000 },
+        limits: { maxTurns: 6 },
+        orchestration,
+      },
+    });
+    const checkpointManager = new GitCheckpointManager({
+      workspace,
+      runId: session.id,
+      dataDirectory,
+    });
+    const run = await new AgentRunner({
+      session,
+      engine,
+      tools: [bashTool],
+      workspace,
+      system: "Create the requested deliverable and validate it when its runtime is available.",
+      instruction,
+      params: { maxTokens: 1_000 },
+      maxTurns: 6,
+      orchestration,
+      checkpointManager,
+    }).run();
+
+    expect(run).toMatchObject({
+      status: "completed",
+      turns: 4,
+      text: "Created answer.txt. Exact runtime validation was unavailable because the dependency was absent.",
+    });
+    expect(engineCalls).toBe(4);
+    expect(liveToolCalls).toBe(3);
+    expect(requests[3]?.tools).toEqual([]);
+
+    const events = await readTraceFile(session.writer.path);
+    const ends = turnEnds(events);
+    expect(ends.slice(0, 3).map((event) => ({
+      validationFailures: event.consecutiveValidationFailureTurns,
+      environmentBlocks: event.consecutiveValidationEnvironmentBlockTurns,
+    }))).toEqual([
+      { validationFailures: 0, environmentBlocks: 0 },
+      { validationFailures: 0, environmentBlocks: 1 },
+      { validationFailures: 0, environmentBlocks: 2 },
+    ]);
+    expect(ends[3]).toMatchObject({ affirmativeValidationCompleted: false });
+
+    const replay = await replayDeterministically({
+      sourceTracePath: session.writer.path,
+      targetDataDirectory: replayDataDirectory,
+      tools: [bashTool],
+    });
+    expect(replay.run).toMatchObject({ status: run.status, turns: run.turns, text: run.text });
+    expect(engineCalls).toBe(4);
+    expect(liveToolCalls).toBe(3);
     expect((await readTraceFile(replay.tracePath)).map(semanticEvent)).toEqual(events.map(semanticEvent));
   });
 });
