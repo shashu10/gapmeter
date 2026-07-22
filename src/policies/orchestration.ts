@@ -19,6 +19,8 @@ export const EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY =
   "evidence_preserving_completion_recovery_v15" as const;
 export const SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY =
   "specification_anchored_multi_deliverable_v16" as const;
+export const TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY =
+  "truncation_resilient_completion_recovery_v17" as const;
 
 export type WorkspaceProgressStrategy =
   | typeof LEGACY_WORKSPACE_PROGRESS_STRATEGY
@@ -36,7 +38,8 @@ export type WorkspaceProgressStrategy =
   | typeof TREE_VERIFIED_V13_STRATEGY
   | typeof WORKSPACE_PROGRESS_STRATEGY
   | typeof EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
-  | typeof SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY;
+  | typeof SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
+  | typeof TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY;
 
 export interface WorkspaceProgressConfig {
   readonly strategy: WorkspaceProgressStrategy;
@@ -143,6 +146,8 @@ export interface OrchestrationPolicyDecision {
   readonly preserveValidationOnUnresolvedCompletion?: boolean;
   /** v16: preserve literal task identifiers and derive acceptance calls independently from the implementation. */
   readonly requireSpecificationAnchoredValidation?: boolean;
+  /** v17: a truncated response-only completion may reopen bounded tool recovery around the preserved draft. */
+  readonly recoverTruncatedFinalResponse?: boolean;
   readonly rejectTextCompletion: boolean;
   readonly countsAsFinalizationIntervention: boolean;
   readonly haltReason?: string;
@@ -189,6 +194,7 @@ function validateConfig(config: WorkspaceProgressConfig): void {
     && config.strategy !== WORKSPACE_PROGRESS_STRATEGY
     && config.strategy !== EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
     && config.strategy !== SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
+    && config.strategy !== TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY
   ) {
     throw new TypeError(`Unsupported orchestration strategy: ${String(config.strategy)}`);
   }
@@ -226,6 +232,7 @@ function validateConfig(config: WorkspaceProgressConfig): void {
     || config.strategy === WORKSPACE_PROGRESS_STRATEGY
     || config.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
     || config.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
+    || config.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY
   ) {
     if (
       typeof config.validationTurnsAfterMutation !== "number"
@@ -257,6 +264,7 @@ function validateConfig(config: WorkspaceProgressConfig): void {
     || config.strategy === WORKSPACE_PROGRESS_STRATEGY
     || config.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
     || config.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
+    || config.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY
   ) {
     if (
       typeof config.validationMaxTokens !== "number"
@@ -345,6 +353,7 @@ export class WorkspaceProgressOrchestrationPolicy implements OrchestrationPolicy
       this.#config.strategy === WORKSPACE_PROGRESS_STRATEGY
       || this.#config.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
       || this.#config.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
+      || this.#config.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY
     )
       && decision.toolMode === "direct_write_required"
       ? {
@@ -355,11 +364,17 @@ export class WorkspaceProgressOrchestrationPolicy implements OrchestrationPolicy
     if (
       this.#config.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
       || this.#config.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
+      || this.#config.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY
     ) {
       const evidencePreservingDecision = this.#decideV15(ctx, guardedDecision);
-      return this.#config.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
-        ? this.#decideV16(evidencePreservingDecision)
-        : evidencePreservingDecision;
+      const specificationAnchoredDecision =
+        this.#config.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
+        || this.#config.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY
+          ? this.#decideV16(evidencePreservingDecision)
+          : evidencePreservingDecision;
+      return this.#config.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY
+        ? { ...specificationAnchoredDecision, recoverTruncatedFinalResponse: true }
+        : specificationAnchoredDecision;
     }
     return guardedDecision;
   }
@@ -380,8 +395,10 @@ export class WorkspaceProgressOrchestrationPolicy implements OrchestrationPolicy
     ctx: OrchestrationPolicyContext,
     baseDecision: OrchestrationPolicyDecision,
   ): OrchestrationPolicyDecision {
+    const truncationResilient =
+      this.#config.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY;
     const recoveryPending = ctx.requiredDeliverablesSatisfied === true
-      && ctx.affirmativeValidationCompleted === true
+      && (ctx.affirmativeValidationCompleted === true || truncationResilient)
       && ctx.consecutiveValidationFailureTurns === 0
       && ctx.finalizationInterventions > 0;
     if (!recoveryPending) {
@@ -396,7 +413,9 @@ export class WorkspaceProgressOrchestrationPolicy implements OrchestrationPolicy
       `Turn ${ctx.turn} of ${ctx.maxTurns}; ${remainingTurns} request(s) remain including this one.`,
       spendText(ctx.runUsd, ctx.maxUsd),
       "Requested deliverables remain satisfied: yes.",
-      "Prior affirmative validation remains valid because no requested deliverable changed.",
+      ctx.affirmativeValidationCompleted === true
+        ? "Prior affirmative validation remains valid because no requested deliverable changed."
+        : "Existing workspace changes and prior tool evidence remain intact.",
       `Unresolved completion recoveries used: ${ctx.finalizationInterventions} of ${this.#config.maxFinalizationInterventions}.`,
     ].join(" ");
 
@@ -427,7 +446,7 @@ export class WorkspaceProgressOrchestrationPolicy implements OrchestrationPolicy
       action: "continue",
       phase: "work",
       reason: "completion_recovery",
-      control: `${status}\nCOMPLETION RECOVERY: the prior completion named unfinished work. You have one bounded tool-enabled turn to address only that specific gap. Make a correction if needed, or run the smallest decisive missing check; do not rerun an already passing broad suite or invent a stronger stress test. If no workspace or tool action is necessary, give a clean past-tense final response now.`,
+      control: `${status}\nCOMPLETION RECOVERY: the prior completion ${truncationResilient ? "was unresolved or truncated" : "named unfinished work"}. You have one bounded tool-enabled turn to address only that specific gap. Make a correction if needed, or run the smallest decisive missing check; do not rerun an already passing broad suite or invent a stronger stress test. If no workspace or tool action is necessary, give a clean past-tense final response now.`,
       requestMaxTokens: clampMaxTokens(ctx.baseMaxTokens, this.#config.validationMaxTokens!),
       toolMode: "auto",
       validationTurnsRemaining: 1,

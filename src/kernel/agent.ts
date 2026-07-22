@@ -29,6 +29,7 @@ import {
   POST_DRAFT_REWRITE_V9_STRATEGY,
   REQUESTED_DELIVERABLE_V5_STRATEGY,
   SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY,
+  TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY,
   TREE_VERIFIED_V13_STRATEGY,
   VERIFIED_COMPLETION_V6_STRATEGY,
   VALIDATION_EVIDENCE_V4_STRATEGY,
@@ -105,6 +106,11 @@ export const EMPTY_COMPLETION_RETRY_FEEDBACK =
 export const TRUNCATED_VALIDATION_RESPONSE_STOP_REASON = "truncated_validation_response";
 export const TRUNCATED_VALIDATION_RESPONSE_FEEDBACK =
   "Harness preserved the validation allowance because the response ended at max_tokens before producing a complete tool call. Retry with one compact, schema-valid tool call and no exploratory preamble.";
+export const TRUNCATED_COMPLETION_RECOVERY_STOP_REASON = "truncated_completion_recovery";
+export const TRUNCATED_COMPLETION_ASSISTANT_MARKER =
+  "[Harness discarded the previous assistant response because it ended at max_tokens.]";
+export const TRUNCATED_COMPLETION_RECOVERY_FEEDBACK =
+  "Harness preserved the existing workspace and prior tool evidence after a truncated completion response. Tools are re-enabled for one bounded recovery. Use one compact correction or validation step focused on the remaining acceptance gap; do not repeat plans or the truncated prose.";
 export const UNRESOLVED_COMPLETION_RESPONSE_STOP_REASON = "unresolved_completion_response";
 export const UNRESOLVED_COMPLETION_RESPONSE_FEEDBACK =
   "Harness rejected completion because the response explicitly identified unfinished work. Tools will be re-enabled for one bounded correction turn. Correct the requested deliverable before validating and finishing; do not merely restate the remaining work.";
@@ -665,6 +671,13 @@ async function reconstructAgentState(
         } else if (payload.stopReason === TRUNCATED_VALIDATION_RESPONSE_STOP_REASON) {
           messages.push({ role: "user", content: TRUNCATED_VALIDATION_RESPONSE_FEEDBACK });
           terminal = undefined;
+        } else if (payload.stopReason === TRUNCATED_COMPLETION_RECOVERY_STOP_REASON) {
+          messages[messages.length - 1] = {
+            role: "assistant",
+            content: TRUNCATED_COMPLETION_ASSISTANT_MARKER,
+          };
+          messages.push({ role: "user", content: TRUNCATED_COMPLETION_RECOVERY_FEEDBACK });
+          terminal = undefined;
         } else if (payload.stopReason === UNRESOLVED_COMPLETION_RESPONSE_STOP_REASON) {
           messages.push({ role: "user", content: UNRESOLVED_COMPLETION_RESPONSE_FEEDBACK });
           terminal = undefined;
@@ -810,7 +823,8 @@ export class AgentRunner {
       || this.#options.orchestration?.strategy === TREE_VERIFIED_V13_STRATEGY
       || this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY
       || this.#options.orchestration?.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
-      || this.#options.orchestration?.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY;
+      || this.#options.orchestration?.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
+      || this.#options.orchestration?.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY;
     const tracksRequestedDeliverables =
       this.#options.orchestration?.strategy === REQUESTED_DELIVERABLE_V5_STRATEGY
       || this.#options.orchestration?.strategy === VERIFIED_COMPLETION_V6_STRATEGY
@@ -823,7 +837,8 @@ export class AgentRunner {
       || this.#options.orchestration?.strategy === TREE_VERIFIED_V13_STRATEGY
       || this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY
       || this.#options.orchestration?.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
-      || this.#options.orchestration?.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY;
+      || this.#options.orchestration?.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
+      || this.#options.orchestration?.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY;
     const tracksVerifiedCompletion =
       this.#options.orchestration?.strategy === VERIFIED_COMPLETION_V6_STRATEGY
       || this.#options.orchestration?.strategy === COMMAND_VALIDATION_V7_STRATEGY
@@ -835,7 +850,8 @@ export class AgentRunner {
       || this.#options.orchestration?.strategy === TREE_VERIFIED_V13_STRATEGY
       || this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY
       || this.#options.orchestration?.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
-      || this.#options.orchestration?.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY;
+      || this.#options.orchestration?.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
+      || this.#options.orchestration?.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY;
     const requiresMaterialRequestedDeliverableProgress =
       this.#options.orchestration?.strategy === MATERIAL_DELIVERABLE_V10_STRATEGY
       || this.#options.orchestration?.strategy === PERIODIC_MATERIAL_V11_STRATEGY
@@ -843,24 +859,29 @@ export class AgentRunner {
       || this.#options.orchestration?.strategy === TREE_VERIFIED_V13_STRATEGY
       || this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY
       || this.#options.orchestration?.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
-      || this.#options.orchestration?.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY;
+      || this.#options.orchestration?.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
+      || this.#options.orchestration?.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY;
     const usesCommentAwarePlaceholderDetection =
       this.#options.orchestration?.strategy === COMMENT_AWARE_V12_STRATEGY
       || this.#options.orchestration?.strategy === TREE_VERIFIED_V13_STRATEGY
       || this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY
       || this.#options.orchestration?.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
-      || this.#options.orchestration?.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY;
+      || this.#options.orchestration?.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
+      || this.#options.orchestration?.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY;
     const requiresActualRequestedDeliverableChange =
       this.#options.orchestration?.strategy === TREE_VERIFIED_V13_STRATEGY
       || this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY
       || this.#options.orchestration?.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
-      || this.#options.orchestration?.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY;
+      || this.#options.orchestration?.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
+      || this.#options.orchestration?.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY;
     const rejectsAllCommentOnlyRequestedDeliverableContent =
       this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY
       || this.#options.orchestration?.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
-      || this.#options.orchestration?.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY;
+      || this.#options.orchestration?.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
+      || this.#options.orchestration?.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY;
     const usesSpecificationAnchoredValidation =
-      this.#options.orchestration?.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY;
+      this.#options.orchestration?.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
+      || this.#options.orchestration?.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY;
     const requestedDeliverables = tracksRequestedDeliverables
       ? extractRequestedDeliverables(this.#options.instruction, session.workspace, {
           includeDirectPathDirectives: usesSpecificationAnchoredValidation,
@@ -1244,6 +1265,31 @@ export class AgentRunner {
       }
       if (calls.length === 0) {
         if (response.stopReason === "max_tokens") {
+          const truncatedCompletionRecoveryAvailable =
+            orchestration?.recoverTruncatedFinalResponse === true
+            && orchestration.toolMode === "none"
+            && workspaceDiffersFromBaseline
+            && turn < maxTurns
+            && finalizationInterventions
+              < (this.#options.orchestration?.maxFinalizationInterventions ?? 0);
+          if (truncatedCompletionRecoveryAvailable) {
+            consecutiveNoProgressTurns += 1;
+            finalizationInterventions += 1;
+            messages[messages.length - 1] = {
+              role: "assistant",
+              content: TRUNCATED_COMPLETION_ASSISTANT_MARKER,
+            };
+            messages.push({ role: "user", content: TRUNCATED_COMPLETION_RECOVERY_FEEDBACK });
+            await this.#endTurn(
+              turn,
+              TRUNCATED_COMPLETION_RECOVERY_STOP_REASON,
+              0,
+              turnUsd,
+              runUsd,
+              currentProgress(false),
+            );
+            continue;
+          }
           if (
             workspaceDiffersFromBaseline
             && orchestration?.preserveValidationOnToolFailure === true

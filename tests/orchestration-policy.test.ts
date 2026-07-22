@@ -14,6 +14,9 @@ import {
   OUTPUT_LIMIT_REASON,
   RESPONSE_ONLY_TOOL_CALL_REASON,
   RESPONSE_ONLY_TOOL_CALL_STOP_REASON,
+  TRUNCATED_COMPLETION_ASSISTANT_MARKER,
+  TRUNCATED_COMPLETION_RECOVERY_FEEDBACK,
+  TRUNCATED_COMPLETION_RECOVERY_STOP_REASON,
   UNRESOLVED_COMPLETION_RESPONSE_FEEDBACK,
   UNRESOLVED_COMPLETION_RESPONSE_STOP_REASON,
   WORKSPACE_PROGRESS_REQUIRED_STOP_REASON,
@@ -35,6 +38,7 @@ import {
   POST_DRAFT_REWRITE_V9_STRATEGY,
   REQUESTED_DELIVERABLE_V5_STRATEGY,
   SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY,
+  TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY,
   TREE_VERIFIED_V13_STRATEGY,
   VERIFIED_COMPLETION_V6_STRATEGY,
   VALIDATION_EVIDENCE_V4_STRATEGY,
@@ -213,6 +217,14 @@ function v16Config(overrides: Partial<WorkspaceProgressConfig> = {}): WorkspaceP
   };
 }
 
+function v17Config(overrides: Partial<WorkspaceProgressConfig> = {}): WorkspaceProgressConfig {
+  return {
+    ...v16Config(),
+    strategy: TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY,
+    ...overrides,
+  };
+}
+
 function policyContext(overrides: Partial<OrchestrationPolicyContext> = {}): OrchestrationPolicyContext {
   return {
     turn: 2,
@@ -235,6 +247,7 @@ function policyContext(overrides: Partial<OrchestrationPolicyContext> = {}): Orc
 async function runEmptyCompletionScenario(
   finalResponses: readonly ChatResponse[],
   orchestration: WorkspaceProgressConfig = v3Config(),
+  maxTurns = 6,
 ) {
   const dataDirectory = await temporaryDirectory("gapmeter-empty-completion-data-");
   const replayDataDirectory = await temporaryDirectory("gapmeter-empty-completion-replay-");
@@ -311,7 +324,7 @@ async function runEmptyCompletionScenario(
     workspace,
     resolvedConfig: {
       params: { maxTokens: 1_000 },
-      limits: { maxTurns: 6 },
+      limits: { maxTurns },
       orchestration,
     },
   });
@@ -323,7 +336,7 @@ async function runEmptyCompletionScenario(
     system: "Create the requested workspace deliverable.",
     instruction: "Create answer.txt.",
     params: { maxTokens: 1_000 },
-    maxTurns: 6,
+    maxTurns,
     orchestration,
   }).run();
 
@@ -827,6 +840,35 @@ describe("workspace-progress orchestration policy", () => {
     );
     expect(v15.requireSpecificationAnchoredValidation).toBeUndefined();
     expect(v15.control).not.toContain("SPECIFICATION ANCHOR");
+  });
+
+  test("v17 enables bounded truncated-final-response recovery without changing v16", () => {
+    const context = policyContext({
+      requiredDeliverablesSatisfied: true,
+      requiredDeliverablePaths: ["answer.txt"],
+      affirmativeValidationCompleted: true,
+      tools: [
+        { name: "bash", progressRole: "possible_workspace_write" },
+        { name: "inspect", progressRole: "none" },
+        { name: "write_file", progressRole: "direct_workspace_write" },
+      ],
+    });
+    const v17 = new WorkspaceProgressOrchestrationPolicy(v17Config()).decide(
+      context,
+      EMPTY_TRACE_READER,
+    );
+    expect(v17).toMatchObject({
+      phase: "final_response",
+      toolMode: "none",
+      recoverTruncatedFinalResponse: true,
+      requireSpecificationAnchoredValidation: true,
+    });
+
+    const v16 = new WorkspaceProgressOrchestrationPolicy(v16Config()).decide(
+      context,
+      EMPTY_TRACE_READER,
+    );
+    expect(v16.recoverTruncatedFinalResponse).toBeUndefined();
   });
 
   test("v8 constrains missing explicit paths without exhausting legacy interventions", () => {
@@ -3167,6 +3209,73 @@ describe("workspace-progress orchestration", () => {
     });
     expect(replay.run).toMatchObject({ status: "aborted", turns: 4, text: "Partial" });
     expect(scenario.counters).toEqual({ engineCalls: 4, liveToolCalls: 2 });
+    expect((await readTraceFile(replay.tracePath)).map(semanticEvent)).toEqual(events.map(semanticEvent));
+  });
+
+  test("v17 discards truncated completion prose, reopens tools, and replays exactly", async () => {
+    const repeatedCompletion = "I will validate the current draft. ".repeat(1_000);
+    const scenario = await runEmptyCompletionScenario([
+      {
+        text: repeatedCompletion,
+        usage: { inputTokens: 10, outputTokens: 4_096 },
+        stopReason: "max_tokens",
+        raw: { final: "truncated-loop" },
+      },
+      {
+        toolCalls: [{
+          name: "write_file",
+          argsJson: '{"path":"answer.txt","content":"corrected\\n"}',
+          callId: "correct-answer",
+        }],
+        usage: { inputTokens: 10, outputTokens: 3 },
+        stopReason: "tool_use",
+        raw: { recovery: "correction" },
+      },
+      {
+        toolCalls: [{ name: "inspect", argsJson: "{}", callId: "inspect-correction" }],
+        usage: { inputTokens: 10, outputTokens: 2 },
+        stopReason: "tool_use",
+        raw: { recovery: "validation" },
+      },
+      {
+        text: "Ready to report.",
+        usage: { inputTokens: 10, outputTokens: 3 },
+        stopReason: "end_turn",
+        raw: { recovery: "finalize" },
+      },
+    ], v17Config(), 8);
+
+    expect(scenario.run).toMatchObject({
+      status: "completed",
+      turns: 7,
+      text: "Ready to report.",
+    });
+    expect(scenario.counters).toEqual({ engineCalls: 7, liveToolCalls: 4 });
+    expect(await readFile(join(scenario.session.workspace, "answer.txt"), "utf8")).toBe("corrected\n");
+    expect(scenario.requests[3]?.tools).toEqual([]);
+    expect(scenario.requests[4]?.tools?.length).toBeGreaterThan(0);
+    const recoveryContext = JSON.stringify(scenario.requests[4]?.messages);
+    expect(recoveryContext).toContain(TRUNCATED_COMPLETION_ASSISTANT_MARKER);
+    expect(recoveryContext).toContain(TRUNCATED_COMPLETION_RECOVERY_FEEDBACK);
+    expect(recoveryContext).not.toContain(repeatedCompletion);
+
+    const events = await readTraceFile(scenario.session.writer.path);
+    expect(turnEnds(events).map((turn) => turn.stopReason)).toContain(
+      TRUNCATED_COMPLETION_RECOVERY_STOP_REASON,
+    );
+    expect(events.filter((event) => event.type === "tool.call")).toHaveLength(4);
+
+    const replay = await replayDeterministically({
+      sourceTracePath: scenario.session.writer.path,
+      targetDataDirectory: scenario.replayDataDirectory,
+      tools: scenario.tools,
+    });
+    expect(replay.run).toMatchObject({
+      status: scenario.run.status,
+      turns: scenario.run.turns,
+      text: scenario.run.text,
+    });
+    expect(scenario.counters).toEqual({ engineCalls: 7, liveToolCalls: 4 });
     expect((await readTraceFile(replay.tracePath)).map(semanticEvent)).toEqual(events.map(semanticEvent));
   });
 });
