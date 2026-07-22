@@ -118,6 +118,7 @@ export const PayloadSchemas = {
     consecutiveNoProgressTurns: z.number().int().nonnegative().optional(),
     consecutiveValidationFailureTurns: z.number().int().nonnegative().optional(),
     consecutiveValidationEnvironmentBlockTurns: z.number().int().nonnegative().optional(),
+    validationDependencyRecoveryTurnsUsed: z.number().int().nonnegative().optional(),
     requiredDeliverablesSatisfied: z.boolean().optional(),
     satisfiedDeliverablePaths: z.array(z.string()).optional(),
     affirmativeValidationCompleted: z.boolean().optional(),

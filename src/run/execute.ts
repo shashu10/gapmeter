@@ -21,7 +21,7 @@ import type { EventPayload, KernelEvent } from "../kernel/events.ts";
 import { RunSession } from "../kernel/run.ts";
 import { readTraceFile } from "../kernel/trace.ts";
 import {
-  ENVIRONMENT_BLOCKED_VALIDATION_V19_STRATEGY,
+  CAPABILITY_AWARE_VALIDATION_V20_STRATEGY,
   type WorkspaceProgressConfig,
 } from "../policies/orchestration.ts";
 import { toolRegistry } from "../tools/registry.ts";
@@ -213,7 +213,7 @@ export function resolvedContextConfig(
 
 export function resolvedWorkspaceProgressConfig(): WorkspaceProgressConfig {
   return {
-    strategy: ENVIRONMENT_BLOCKED_VALIDATION_V19_STRATEGY,
+    strategy: CAPABILITY_AWARE_VALIDATION_V20_STRATEGY,
     completionRequiresWorkspaceChange: true,
     draftAfterNoProgressTurns: 2,
     draftAtUsdPct: 0.25,
@@ -226,6 +226,7 @@ export function resolvedWorkspaceProgressConfig(): WorkspaceProgressConfig {
     validationMaxTokens: 128_000,
     validationFailureRetries: 2,
     validationEnvironmentBlockLimit: 2,
+    validationDependencyRecoveryTurns: 2,
     emptyCompletionRetries: 1,
     finalResponseMaxTokens: 128_000,
   };
@@ -310,6 +311,7 @@ export async function executeLocalRun(
     specPath: input.specPath,
     systemPrompt: input.systemPrompt,
     systemPromptFragmentPaths: input.systemPromptFragmentPaths,
+    allowNetwork: input.allowNetwork ?? false,
   });
   const params = resolvedParams(profile, maxTokens);
   const factoryOptions: EngineFactoryOptions = { env, fetch: dependencies.fetch };

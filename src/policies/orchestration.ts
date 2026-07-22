@@ -25,6 +25,8 @@ export const INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY =
   "independent_post_mutation_validation_v18" as const;
 export const ENVIRONMENT_BLOCKED_VALIDATION_V19_STRATEGY =
   "environment_blocked_validation_recovery_v19" as const;
+export const CAPABILITY_AWARE_VALIDATION_V20_STRATEGY =
+  "capability_aware_validation_recovery_v20" as const;
 
 export type WorkspaceProgressStrategy =
   | typeof LEGACY_WORKSPACE_PROGRESS_STRATEGY
@@ -45,7 +47,8 @@ export type WorkspaceProgressStrategy =
   | typeof SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
   | typeof TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY
   | typeof INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY
-  | typeof ENVIRONMENT_BLOCKED_VALIDATION_V19_STRATEGY;
+  | typeof ENVIRONMENT_BLOCKED_VALIDATION_V19_STRATEGY
+  | typeof CAPABILITY_AWARE_VALIDATION_V20_STRATEGY;
 
 export interface WorkspaceProgressConfig {
   readonly strategy: WorkspaceProgressStrategy;
@@ -67,6 +70,8 @@ export interface WorkspaceProgressConfig {
   readonly validationFailureRetries?: number;
   /** v19: consecutive unavailable-runtime validation turns before an honest unvalidated completion. */
   readonly validationEnvironmentBlockLimit?: number;
+  /** v20: extra dependency-recovery validation turns when the operator enabled a supporting capability. */
+  readonly validationDependencyRecoveryTurns?: number;
   /** v3+: retries allowed after an empty reserved completion response. */
   readonly emptyCompletionRetries?: number;
 }
@@ -84,6 +89,10 @@ export interface OrchestrationPolicyContext {
   readonly consecutiveNoProgressTurns: number;
   readonly consecutiveValidationFailureTurns: number;
   readonly consecutiveValidationEnvironmentBlockTurns?: number;
+  /** v20: the operator explicitly enabled a capability, currently network access, that can restore validation deps. */
+  readonly validationDependencyRecoveryAvailable?: boolean;
+  /** v20: dependency-recovery turns already consumed across the entire run. */
+  readonly validationDependencyRecoveryTurnsUsed?: number;
   readonly emptyCompletionRetriesUsed?: number;
   readonly finalizationInterventions: number;
   readonly workspaceDiffersFromBaseline: boolean;
@@ -109,6 +118,7 @@ export interface OrchestrationPolicyDecision {
     | "validation_failure_retry"
     | "validation_failure_exhausted"
     | "validation_environment_blocked"
+    | "validation_dependency_recovery"
     | "validation_complete"
     | "completion_recovery"
     | "final_response_reserve";
@@ -162,10 +172,14 @@ export interface OrchestrationPolicyDecision {
   readonly requireIndependentPostMutationValidation?: boolean;
   /** v18: present-progressive work announcements are not completion responses. */
   readonly rejectOngoingActionCompletion?: boolean;
-  /** v19: unavailable commands, dependencies, runtimes, and policy-blocked probes are not assertion failures. */
+  /** v19+: unavailable commands, dependencies, runtimes, and transient infrastructure are not assertion failures. */
   readonly classifyValidationEnvironmentBlockers?: boolean;
   /** v19: a bounded environment block may finish without claiming affirmative validation. */
   readonly allowUnvalidatedCompletionAfterEnvironmentBlock?: boolean;
+  /** v20: workspace-jail/path-policy mistakes remain validation failures, not unavailable environments. */
+  readonly excludePathPolicyValidationEnvironmentBlockers?: boolean;
+  /** v20: bounded dependency recovery requests still available because an operator capability was advertised. */
+  readonly validationDependencyRecoveryTurnsRemaining?: number;
   readonly rejectTextCompletion: boolean;
   readonly countsAsFinalizationIntervention: boolean;
   readonly haltReason?: string;
@@ -215,6 +229,7 @@ function validateConfig(config: WorkspaceProgressConfig): void {
     && config.strategy !== TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY
     && config.strategy !== INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY
     && config.strategy !== ENVIRONMENT_BLOCKED_VALIDATION_V19_STRATEGY
+    && config.strategy !== CAPABILITY_AWARE_VALIDATION_V20_STRATEGY
   ) {
     throw new TypeError(`Unsupported orchestration strategy: ${String(config.strategy)}`);
   }
@@ -255,6 +270,7 @@ function validateConfig(config: WorkspaceProgressConfig): void {
     || config.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY
     || config.strategy === INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY
     || config.strategy === ENVIRONMENT_BLOCKED_VALIDATION_V19_STRATEGY
+    || config.strategy === CAPABILITY_AWARE_VALIDATION_V20_STRATEGY
   ) {
     if (
       typeof config.validationTurnsAfterMutation !== "number"
@@ -289,6 +305,7 @@ function validateConfig(config: WorkspaceProgressConfig): void {
     || config.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY
     || config.strategy === INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY
     || config.strategy === ENVIRONMENT_BLOCKED_VALIDATION_V19_STRATEGY
+    || config.strategy === CAPABILITY_AWARE_VALIDATION_V20_STRATEGY
   ) {
     if (
       typeof config.validationMaxTokens !== "number"
@@ -315,14 +332,27 @@ function validateConfig(config: WorkspaceProgressConfig): void {
     }
   }
   if (
-    config.strategy === ENVIRONMENT_BLOCKED_VALIDATION_V19_STRATEGY
+    (
+      config.strategy === ENVIRONMENT_BLOCKED_VALIDATION_V19_STRATEGY
+      || config.strategy === CAPABILITY_AWARE_VALIDATION_V20_STRATEGY
+    )
     && (
       typeof config.validationEnvironmentBlockLimit !== "number"
       || !Number.isInteger(config.validationEnvironmentBlockLimit)
       || config.validationEnvironmentBlockLimit < 1
     )
   ) {
-    throw new RangeError("validationEnvironmentBlockLimit must be a positive integer for v19");
+    throw new RangeError("validationEnvironmentBlockLimit must be a positive integer for v19/v20");
+  }
+  if (
+    config.strategy === CAPABILITY_AWARE_VALIDATION_V20_STRATEGY
+    && (
+      typeof config.validationDependencyRecoveryTurns !== "number"
+      || !Number.isInteger(config.validationDependencyRecoveryTurns)
+      || config.validationDependencyRecoveryTurns < 0
+    )
+  ) {
+    throw new RangeError("validationDependencyRecoveryTurns must be a non-negative integer for v20");
   }
 }
 
@@ -390,6 +420,7 @@ export class WorkspaceProgressOrchestrationPolicy implements OrchestrationPolicy
       || this.#config.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY
       || this.#config.strategy === INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY
       || this.#config.strategy === ENVIRONMENT_BLOCKED_VALIDATION_V19_STRATEGY
+      || this.#config.strategy === CAPABILITY_AWARE_VALIDATION_V20_STRATEGY
     )
       && decision.toolMode === "direct_write_required"
       ? {
@@ -403,6 +434,7 @@ export class WorkspaceProgressOrchestrationPolicy implements OrchestrationPolicy
       || this.#config.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY
       || this.#config.strategy === INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY
       || this.#config.strategy === ENVIRONMENT_BLOCKED_VALIDATION_V19_STRATEGY
+      || this.#config.strategy === CAPABILITY_AWARE_VALIDATION_V20_STRATEGY
     ) {
       const evidencePreservingDecision = this.#decideV15(ctx, guardedDecision);
       const specificationAnchoredDecision =
@@ -410,21 +442,27 @@ export class WorkspaceProgressOrchestrationPolicy implements OrchestrationPolicy
         || this.#config.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY
         || this.#config.strategy === INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY
         || this.#config.strategy === ENVIRONMENT_BLOCKED_VALIDATION_V19_STRATEGY
+        || this.#config.strategy === CAPABILITY_AWARE_VALIDATION_V20_STRATEGY
           ? this.#decideV16(evidencePreservingDecision)
           : evidencePreservingDecision;
       const truncationResilientDecision =
         this.#config.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY
         || this.#config.strategy === INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY
         || this.#config.strategy === ENVIRONMENT_BLOCKED_VALIDATION_V19_STRATEGY
+        || this.#config.strategy === CAPABILITY_AWARE_VALIDATION_V20_STRATEGY
         ? { ...specificationAnchoredDecision, recoverTruncatedFinalResponse: true }
         : specificationAnchoredDecision;
       const independentValidationDecision =
         this.#config.strategy === INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY
         || this.#config.strategy === ENVIRONMENT_BLOCKED_VALIDATION_V19_STRATEGY
+        || this.#config.strategy === CAPABILITY_AWARE_VALIDATION_V20_STRATEGY
           ? this.#decideV18(truncationResilientDecision)
           : truncationResilientDecision;
-      return this.#config.strategy === ENVIRONMENT_BLOCKED_VALIDATION_V19_STRATEGY
-        ? this.#decideV19(ctx, independentValidationDecision)
+      if (this.#config.strategy === ENVIRONMENT_BLOCKED_VALIDATION_V19_STRATEGY) {
+        return this.#decideV19(ctx, independentValidationDecision);
+      }
+      return this.#config.strategy === CAPABILITY_AWARE_VALIDATION_V20_STRATEGY
+        ? this.#decideV20(ctx, independentValidationDecision)
         : independentValidationDecision;
     }
     return guardedDecision;
@@ -500,6 +538,126 @@ export class WorkspaceProgressOrchestrationPolicy implements OrchestrationPolicy
     };
   }
 
+  #decideV20(
+    ctx: OrchestrationPolicyContext,
+    baseDecision: OrchestrationPolicyDecision,
+  ): OrchestrationPolicyDecision {
+    const blockedTurns = ctx.consecutiveValidationEnvironmentBlockTurns ?? 0;
+    const blockLimit = this.#config.validationEnvironmentBlockLimit!;
+    const bashAvailable = ctx.tools.some((tool) => tool.name === "bash");
+    const recoveryAllowance = ctx.validationDependencyRecoveryAvailable === true && bashAvailable
+      ? this.#config.validationDependencyRecoveryTurns!
+      : 0;
+    const recoveryTurnsUsed = ctx.validationDependencyRecoveryTurnsUsed ?? 0;
+    const configuredRecoveryTurnsRemaining = Math.max(0, recoveryAllowance - recoveryTurnsUsed);
+    const remainingRequests = Math.max(0, ctx.maxTurns - ctx.turn + 1);
+    const recoveryTurnCapacity = Math.max(0, remainingRequests - 1);
+    const recoveryTurnsRemaining = Math.min(configuredRecoveryTurnsRemaining, recoveryTurnCapacity);
+    const common = {
+      classifyValidationEnvironmentBlockers: true,
+      excludePathPolicyValidationEnvironmentBlockers: true,
+      validationDependencyRecoveryTurnsRemaining: recoveryTurnsRemaining,
+    } as const;
+    const eligible = baseDecision.action === "continue"
+      && ctx.requiredDeliverablesSatisfied === true
+      && ctx.affirmativeValidationCompleted !== true;
+    const recoveryStarted = recoveryTurnsUsed > 0;
+    const recoveryTriggered = recoveryStarted || blockedTurns >= blockLimit;
+    const baseAllowsRecovery = baseDecision.finalResponseReserved !== true
+      && baseDecision.toolMode !== "none";
+
+    if (!eligible) return { ...baseDecision, ...common };
+
+    if (recoveryTriggered && recoveryTurnsRemaining > 0 && baseAllowsRecovery) {
+      const {
+        offeredToolNames: _offeredToolNames,
+        toolChoice: _toolChoice,
+        ...recoveryBase
+      } = baseDecision;
+      return {
+        ...recoveryBase,
+        ...common,
+        action: "continue",
+        phase: "validate",
+        reason: "validation_dependency_recovery",
+        control: `Turn ${ctx.turn} of ${ctx.maxTurns}; ${remainingRequests} request(s) remain including this one. ${spendText(ctx.runUsd, ctx.maxUsd)} Dependency recovery has ${recoveryTurnsRemaining} bounded request(s) remaining including this one; one later request is reserved for a tool-free final response.\nDEPENDENCY RECOVERY: the operator explicitly advertised a supporting runtime or network capability. Use an installed dependency manager by name only if needed to restore the missing validation dependency, then run one focused fail-loud check. A large dependency bootstrap may set Bash timeout_ms as high as 600000. If only one recovery request remains, combine bootstrap and focused fail-loud validation in that tool call. Keep every filesystem path inside the workspace jail; path-policy violations are repairable command errors, not unavailable-runtime evidence.`,
+        requestMaxTokens: clampMaxTokens(ctx.baseMaxTokens, this.#config.validationMaxTokens!),
+        offeredToolNames: ["bash"],
+        toolChoice: { name: "bash" },
+        toolMode: "validation_required",
+        validationTurnsRemaining: recoveryTurnsRemaining,
+        finalResponseReserved: false,
+        deferTextCompletionToFinalResponse: false,
+        preserveValidationOnToolFailure: true,
+        rejectTruncatedToolCalls: true,
+        requireAffirmativeValidationEvidence: true,
+        completionRequiresAffirmativeValidation: true,
+        rejectTextCompletion: true,
+        countsAsFinalizationIntervention: false,
+      };
+    }
+
+    if (blockedTurns >= blockLimit && ctx.consecutiveValidationFailureTurns === 0) {
+      const paths = ctx.requiredDeliverablePaths ?? [];
+      const deliverables = paths.length === 0 ? "the requested deliverable" : paths.join(", ");
+      return {
+        ...baseDecision,
+        ...common,
+        action: "continue",
+        phase: "final_response",
+        reason: "validation_environment_blocked",
+        control: `Turn ${ctx.turn} of ${ctx.maxTurns}; ${remainingRequests} request(s) remain including this one. ${blockedTurns} consecutive validation attempts were blocked by unavailable commands, dependencies, runtimes, or transient infrastructure rather than an acceptance mismatch.\nUNVALIDATED FINAL RESPONSE REQUIRED: tools are disabled. Give a concise past-tense summary of ${deliverables}. State that exact runtime validation was unavailable; do not claim that tests passed and do not begin more work.`,
+        requestMaxTokens: clampMaxTokens(ctx.baseMaxTokens, this.#config.finalResponseMaxTokens!),
+        offeredToolNames: [],
+        toolChoice: "none",
+        toolMode: "none",
+        validationTurnsRemaining: 0,
+        finalResponseReserved: true,
+        deferTextCompletionToFinalResponse: false,
+        requireNonEmptyTextCompletion: true,
+        completionRequiresAffirmativeValidation: false,
+        rejectIncompleteCompletion: true,
+        rejectTextCompletion: false,
+        countsAsFinalizationIntervention: false,
+        allowUnvalidatedCompletionAfterEnvironmentBlock: true,
+        validationDependencyRecoveryTurnsRemaining: 0,
+      };
+    }
+
+    if (recoveryStarted && remainingRequests === 1) {
+      const failureStatus = ctx.consecutiveValidationFailureTurns > 0
+        ? "The latest acceptance validation failed."
+        : "Dependency bootstrap completed, but affirmative acceptance validation did not.";
+      return {
+        ...baseDecision,
+        ...common,
+        action: "continue",
+        phase: "final_response",
+        reason: "final_response_reserve",
+        control: `Turn ${ctx.turn} of ${ctx.maxTurns}; this is the reserved tool-free final response. ${failureStatus}\nFINAL RESPONSE REQUIRED: tools are disabled. Give a concise past-tense status summary, explicitly state that acceptance validation did not pass, and do not claim completion or begin more work.`,
+        requestMaxTokens: clampMaxTokens(ctx.baseMaxTokens, this.#config.finalResponseMaxTokens!),
+        offeredToolNames: [],
+        toolChoice: "none",
+        toolMode: "none",
+        validationTurnsRemaining: 0,
+        finalResponseReserved: true,
+        deferTextCompletionToFinalResponse: false,
+        requireNonEmptyTextCompletion: true,
+        completionRequiresAffirmativeValidation: false,
+        rejectIncompleteCompletion: false,
+        rejectUnresolvedCompletion: false,
+        rejectTextCompletion: false,
+        countsAsFinalizationIntervention: false,
+        validationDependencyRecoveryTurnsRemaining: 0,
+      };
+    }
+
+    if (ctx.consecutiveValidationFailureTurns > 0 || blockedTurns < blockLimit) {
+      return { ...baseDecision, ...common };
+    }
+    return { ...baseDecision, ...common };
+  }
+
   #decideV15(
     ctx: OrchestrationPolicyContext,
     baseDecision: OrchestrationPolicyDecision,
@@ -507,7 +665,8 @@ export class WorkspaceProgressOrchestrationPolicy implements OrchestrationPolicy
     const truncationResilient =
       this.#config.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY
       || this.#config.strategy === INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY
-      || this.#config.strategy === ENVIRONMENT_BLOCKED_VALIDATION_V19_STRATEGY;
+      || this.#config.strategy === ENVIRONMENT_BLOCKED_VALIDATION_V19_STRATEGY
+      || this.#config.strategy === CAPABILITY_AWARE_VALIDATION_V20_STRATEGY;
     const recoveryPending = ctx.requiredDeliverablesSatisfied === true
       && (ctx.affirmativeValidationCompleted === true || truncationResilient)
       && ctx.consecutiveValidationFailureTurns === 0

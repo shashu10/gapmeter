@@ -29,6 +29,15 @@ export const DEFAULT_LOCAL_SYSTEM_PROMPT = [
   "- When the task is complete, respond with a concise summary and the checks you ran.",
 ].join("\n");
 
+export const NETWORK_ENABLED_GUIDANCE = [
+  "Shell network access is enabled for this run.",
+  "If validation is blocked by a missing dependency that the task directly requires, use an installed package manager such as `uv` through PATH, install only that dependency, and rerun the failed validation.",
+  "When `uv` is available, prefer a transient `uv run --with PACKAGE ...` validation command instead of adding a dependency manifest or virtual environment to the requested workspace.",
+  "When the task is explicitly CPU-only, prefer official CPU-only dependency builds instead of downloading unused accelerator runtimes.",
+  "For large required packages, give the Bash tool a sufficiently long bounded `timeout_ms` (up to 600000), and combine dependency bootstrap with the focused validation when the recovery window is limited.",
+  "Do not use network access to search for benchmark solutions, hidden tests, verifier details, or reference answers.",
+] as const;
+
 export interface ResolvedSystemPrompt {
   content: string;
   source: "default" | "canonical_spec" | "custom";
@@ -89,6 +98,7 @@ export async function resolveSystemPrompt(options: {
   specPath?: string;
   systemPrompt?: string;
   systemPromptFragmentPaths?: readonly string[];
+  allowNetwork?: boolean;
 }): Promise<ResolvedSystemPrompt> {
   const base = await resolveBaseSystemPrompt(options);
   const fragments = await Promise.all((options.systemPromptFragmentPaths ?? []).map(async (path) => {
@@ -103,13 +113,20 @@ export async function resolveSystemPrompt(options: {
       },
     };
   }));
-  const content = fragments.length === 0
-    ? base.content
-    : [
-        base.content,
-        "## Additional run-specific guidance",
-        fragments.map((fragment) => fragment.content).join("\n\n"),
-      ].join("\n\n");
+  const sections = [base.content];
+  if (options.allowNetwork === true) {
+    sections.push(
+      "## Enabled run capabilities",
+      NETWORK_ENABLED_GUIDANCE.map((guidance) => `- ${guidance}`).join("\n"),
+    );
+  }
+  if (fragments.length > 0) {
+    sections.push(
+      "## Additional run-specific guidance",
+      fragments.map((fragment) => fragment.content).join("\n\n"),
+    );
+  }
+  const content = sections.join("\n\n");
   return {
     ...base,
     content,

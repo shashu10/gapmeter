@@ -21,6 +21,7 @@ import {
 } from "../tools/types.ts";
 import { createToolIntentKey, ToolIntentLedger } from "../policies/tool.ts";
 import {
+  CAPABILITY_AWARE_VALIDATION_V20_STRATEGY,
   COMMENT_AWARE_V12_STRATEGY,
   COMMAND_VALIDATION_V7_STRATEGY,
   EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY,
@@ -146,6 +147,7 @@ interface InitialAgentState {
     consecutiveNoProgressTurns: number;
     consecutiveValidationFailureTurns: number;
     consecutiveValidationEnvironmentBlockTurns: number;
+    validationDependencyRecoveryTurnsUsed: number;
     requiredDeliverablesSatisfied: boolean;
     satisfiedDeliverablePaths: string[];
     affirmativeValidationCompleted: boolean;
@@ -167,6 +169,7 @@ type TurnProgress = Pick<
   | "consecutiveNoProgressTurns"
   | "consecutiveValidationFailureTurns"
   | "consecutiveValidationEnvironmentBlockTurns"
+  | "validationDependencyRecoveryTurnsUsed"
   | "requiredDeliverablesSatisfied"
   | "satisfiedDeliverablePaths"
   | "affirmativeValidationCompleted"
@@ -181,6 +184,7 @@ interface ToolExecutionOutcome {
   workspaceChanged: boolean;
   gitTree?: string;
   failureClass?: ToolFailureClass;
+  failureCode?: string;
 }
 
 function compactRecord(value: Record<string, unknown>): Record<string, unknown> {
@@ -325,8 +329,26 @@ function responseIsIncomplete(text: string, rejectOngoingAction = false): boolea
 const MISSING_VALIDATION_RUNTIME_PATTERN =
   /(?:ModuleNotFoundError|No module named|command not found|executable file not found|cannot execute: required file not found)/i;
 
-function validationBlockedByEnvironment(outcome: ToolExecutionOutcome): boolean {
+const VALIDATION_PATH_POLICY_FAILURE_CODES = new Set([
+  "ABSOLUTE_PATH_DENIED",
+  "BASH_PATH_DENIED",
+  "PARENT_PATH_DENIED",
+  "SYMLINK_DENIED",
+  "WORKSPACE_ESCAPE",
+]);
+
+function validationBlockedByEnvironment(
+  outcome: ToolExecutionOutcome,
+  excludePathPolicyFailures = false,
+): boolean {
   if (!outcome.isError) return false;
+  if (
+    excludePathPolicyFailures
+    && outcome.failureCode !== undefined
+    && VALIDATION_PATH_POLICY_FAILURE_CODES.has(outcome.failureCode)
+  ) {
+    return false;
+  }
   if (
     outcome.failureClass === "not_found"
     || outcome.failureClass === "permission"
@@ -571,6 +593,7 @@ async function reconstructAgentState(
   let consecutiveNoProgressTurns = 0;
   let consecutiveValidationFailureTurns = 0;
   let consecutiveValidationEnvironmentBlockTurns = 0;
+  let validationDependencyRecoveryTurnsUsed = 0;
   let requiredDeliverablesSatisfied = false;
   let satisfiedDeliverablePaths: string[] = [];
   let affirmativeValidationCompleted = false;
@@ -664,6 +687,8 @@ async function reconstructAgentState(
         consecutiveValidationEnvironmentBlockTurns =
           payload.consecutiveValidationEnvironmentBlockTurns
           ?? consecutiveValidationEnvironmentBlockTurns;
+        validationDependencyRecoveryTurnsUsed = payload.validationDependencyRecoveryTurnsUsed
+          ?? validationDependencyRecoveryTurnsUsed;
         requiredDeliverablesSatisfied = payload.requiredDeliverablesSatisfied
           ?? requiredDeliverablesSatisfied;
         satisfiedDeliverablePaths = payload.satisfiedDeliverablePaths
@@ -748,6 +773,7 @@ async function reconstructAgentState(
       consecutiveNoProgressTurns,
       consecutiveValidationFailureTurns,
       consecutiveValidationEnvironmentBlockTurns,
+      validationDependencyRecoveryTurnsUsed,
       requiredDeliverablesSatisfied,
       satisfiedDeliverablePaths,
       affirmativeValidationCompleted,
@@ -824,6 +850,7 @@ export class AgentRunner {
             consecutiveNoProgressTurns: 0,
             consecutiveValidationFailureTurns: 0,
             consecutiveValidationEnvironmentBlockTurns: 0,
+            validationDependencyRecoveryTurnsUsed: 0,
             requiredDeliverablesSatisfied: false,
             satisfiedDeliverablePaths: [],
             affirmativeValidationCompleted: false,
@@ -839,6 +866,7 @@ export class AgentRunner {
     let consecutiveValidationFailureTurns = initial.progress.consecutiveValidationFailureTurns;
     let consecutiveValidationEnvironmentBlockTurns =
       initial.progress.consecutiveValidationEnvironmentBlockTurns;
+    let validationDependencyRecoveryTurnsUsed = initial.progress.validationDependencyRecoveryTurnsUsed;
     let requiredDeliverablesSatisfied = initial.progress.requiredDeliverablesSatisfied;
     const satisfiedDeliverablePaths = new Set(initial.progress.satisfiedDeliverablePaths);
     let affirmativeValidationCompleted = initial.progress.affirmativeValidationCompleted;
@@ -860,7 +888,8 @@ export class AgentRunner {
       || this.#options.orchestration?.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
       || this.#options.orchestration?.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY
       || this.#options.orchestration?.strategy === INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY
-      || this.#options.orchestration?.strategy === ENVIRONMENT_BLOCKED_VALIDATION_V19_STRATEGY;
+      || this.#options.orchestration?.strategy === ENVIRONMENT_BLOCKED_VALIDATION_V19_STRATEGY
+      || this.#options.orchestration?.strategy === CAPABILITY_AWARE_VALIDATION_V20_STRATEGY;
     const tracksRequestedDeliverables =
       this.#options.orchestration?.strategy === REQUESTED_DELIVERABLE_V5_STRATEGY
       || this.#options.orchestration?.strategy === VERIFIED_COMPLETION_V6_STRATEGY
@@ -876,7 +905,8 @@ export class AgentRunner {
       || this.#options.orchestration?.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
       || this.#options.orchestration?.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY
       || this.#options.orchestration?.strategy === INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY
-      || this.#options.orchestration?.strategy === ENVIRONMENT_BLOCKED_VALIDATION_V19_STRATEGY;
+      || this.#options.orchestration?.strategy === ENVIRONMENT_BLOCKED_VALIDATION_V19_STRATEGY
+      || this.#options.orchestration?.strategy === CAPABILITY_AWARE_VALIDATION_V20_STRATEGY;
     const tracksVerifiedCompletion =
       this.#options.orchestration?.strategy === VERIFIED_COMPLETION_V6_STRATEGY
       || this.#options.orchestration?.strategy === COMMAND_VALIDATION_V7_STRATEGY
@@ -891,7 +921,8 @@ export class AgentRunner {
       || this.#options.orchestration?.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
       || this.#options.orchestration?.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY
       || this.#options.orchestration?.strategy === INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY
-      || this.#options.orchestration?.strategy === ENVIRONMENT_BLOCKED_VALIDATION_V19_STRATEGY;
+      || this.#options.orchestration?.strategy === ENVIRONMENT_BLOCKED_VALIDATION_V19_STRATEGY
+      || this.#options.orchestration?.strategy === CAPABILITY_AWARE_VALIDATION_V20_STRATEGY;
     const requiresMaterialRequestedDeliverableProgress =
       this.#options.orchestration?.strategy === MATERIAL_DELIVERABLE_V10_STRATEGY
       || this.#options.orchestration?.strategy === PERIODIC_MATERIAL_V11_STRATEGY
@@ -902,7 +933,8 @@ export class AgentRunner {
       || this.#options.orchestration?.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
       || this.#options.orchestration?.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY
       || this.#options.orchestration?.strategy === INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY
-      || this.#options.orchestration?.strategy === ENVIRONMENT_BLOCKED_VALIDATION_V19_STRATEGY;
+      || this.#options.orchestration?.strategy === ENVIRONMENT_BLOCKED_VALIDATION_V19_STRATEGY
+      || this.#options.orchestration?.strategy === CAPABILITY_AWARE_VALIDATION_V20_STRATEGY;
     const usesCommentAwarePlaceholderDetection =
       this.#options.orchestration?.strategy === COMMENT_AWARE_V12_STRATEGY
       || this.#options.orchestration?.strategy === TREE_VERIFIED_V13_STRATEGY
@@ -911,7 +943,8 @@ export class AgentRunner {
       || this.#options.orchestration?.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
       || this.#options.orchestration?.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY
       || this.#options.orchestration?.strategy === INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY
-      || this.#options.orchestration?.strategy === ENVIRONMENT_BLOCKED_VALIDATION_V19_STRATEGY;
+      || this.#options.orchestration?.strategy === ENVIRONMENT_BLOCKED_VALIDATION_V19_STRATEGY
+      || this.#options.orchestration?.strategy === CAPABILITY_AWARE_VALIDATION_V20_STRATEGY;
     const requiresActualRequestedDeliverableChange =
       this.#options.orchestration?.strategy === TREE_VERIFIED_V13_STRATEGY
       || this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY
@@ -919,21 +952,27 @@ export class AgentRunner {
       || this.#options.orchestration?.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
       || this.#options.orchestration?.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY
       || this.#options.orchestration?.strategy === INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY
-      || this.#options.orchestration?.strategy === ENVIRONMENT_BLOCKED_VALIDATION_V19_STRATEGY;
+      || this.#options.orchestration?.strategy === ENVIRONMENT_BLOCKED_VALIDATION_V19_STRATEGY
+      || this.#options.orchestration?.strategy === CAPABILITY_AWARE_VALIDATION_V20_STRATEGY;
     const rejectsAllCommentOnlyRequestedDeliverableContent =
       this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY
       || this.#options.orchestration?.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
       || this.#options.orchestration?.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
       || this.#options.orchestration?.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY
       || this.#options.orchestration?.strategy === INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY
-      || this.#options.orchestration?.strategy === ENVIRONMENT_BLOCKED_VALIDATION_V19_STRATEGY;
+      || this.#options.orchestration?.strategy === ENVIRONMENT_BLOCKED_VALIDATION_V19_STRATEGY
+      || this.#options.orchestration?.strategy === CAPABILITY_AWARE_VALIDATION_V20_STRATEGY;
     const usesSpecificationAnchoredValidation =
       this.#options.orchestration?.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
       || this.#options.orchestration?.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY
       || this.#options.orchestration?.strategy === INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY
-      || this.#options.orchestration?.strategy === ENVIRONMENT_BLOCKED_VALIDATION_V19_STRATEGY;
+      || this.#options.orchestration?.strategy === ENVIRONMENT_BLOCKED_VALIDATION_V19_STRATEGY
+      || this.#options.orchestration?.strategy === CAPABILITY_AWARE_VALIDATION_V20_STRATEGY;
     const tracksValidationEnvironmentBlocks =
-      this.#options.orchestration?.strategy === ENVIRONMENT_BLOCKED_VALIDATION_V19_STRATEGY;
+      this.#options.orchestration?.strategy === ENVIRONMENT_BLOCKED_VALIDATION_V19_STRATEGY
+      || this.#options.orchestration?.strategy === CAPABILITY_AWARE_VALIDATION_V20_STRATEGY;
+    const supportsValidationDependencyRecovery =
+      this.#options.orchestration?.strategy === CAPABILITY_AWARE_VALIDATION_V20_STRATEGY;
     const requestedDeliverables = tracksRequestedDeliverables
       ? extractRequestedDeliverables(this.#options.instruction, session.workspace, {
           includeDirectPathDirectives: usesSpecificationAnchoredValidation,
@@ -951,6 +990,9 @@ export class AgentRunner {
       ...(recordsValidationFailures ? { consecutiveValidationFailureTurns } : {}),
       ...(tracksValidationEnvironmentBlocks
         ? { consecutiveValidationEnvironmentBlockTurns }
+        : {}),
+      ...(supportsValidationDependencyRecovery
+        ? { validationDependencyRecoveryTurnsUsed }
         : {}),
       ...(tracksRequestedDeliverables ? { requiredDeliverablesSatisfied } : {}),
       ...(tracksRequestedDeliverables
@@ -1008,6 +1050,12 @@ export class AgentRunner {
               consecutiveNoProgressTurns,
               consecutiveValidationFailureTurns,
               consecutiveValidationEnvironmentBlockTurns,
+              ...(supportsValidationDependencyRecovery
+                ? {
+                    validationDependencyRecoveryAvailable: this.#options.allowNetwork === true,
+                    validationDependencyRecoveryTurnsUsed,
+                  }
+                : {}),
               ...(recordsEmptyCompletionRetries ? { emptyCompletionRetriesUsed } : {}),
               finalizationInterventions,
               workspaceDiffersFromBaseline,
@@ -1143,6 +1191,12 @@ export class AgentRunner {
                   ...(tracksValidationEnvironmentBlocks
                     ? { consecutiveValidationEnvironmentBlockTurns }
                     : {}),
+                  ...(supportsValidationDependencyRecovery
+                    ? {
+                        validationDependencyRecoveryAvailable: this.#options.allowNetwork === true,
+                        validationDependencyRecoveryTurnsUsed,
+                      }
+                    : {}),
                   finalizationInterventions,
                   runUsd,
                   remainingUsd: maxUsd === undefined ? null : Math.max(0, maxUsd - runUsd),
@@ -1190,6 +1244,18 @@ export class AgentRunner {
                     : {
                         allowUnvalidatedCompletionAfterEnvironmentBlock:
                           orchestration.allowUnvalidatedCompletionAfterEnvironmentBlock,
+                      }),
+                  ...(orchestration.excludePathPolicyValidationEnvironmentBlockers === undefined
+                    ? {}
+                    : {
+                        excludePathPolicyValidationEnvironmentBlockers:
+                          orchestration.excludePathPolicyValidationEnvironmentBlockers,
+                      }),
+                  ...(orchestration.validationDependencyRecoveryTurnsRemaining === undefined
+                    ? {}
+                    : {
+                        validationDependencyRecoveryTurnsRemaining:
+                          orchestration.validationDependencyRecoveryTurnsRemaining,
                       }),
                   ...(orchestration.deferTextCompletionToFinalResponse === undefined
                     ? {}
@@ -1302,6 +1368,12 @@ export class AgentRunner {
         payload: await responsePayload(session, response),
         cost: this.#options.costForResponse?.(response) ?? priceUsage(response.usage, this.#options.pricing),
       });
+      if (
+        supportsValidationDependencyRecovery
+        && orchestration?.reason === "validation_dependency_recovery"
+      ) {
+        validationDependencyRecoveryTurnsUsed += 1;
+      }
       const turnUsd = modelEvent.cost?.usd ?? 0;
       runUsd += turnUsd;
       messages.push(response.assistantMessage ?? assistantMessage(response));
@@ -1558,7 +1630,10 @@ export class AgentRunner {
             failedToolCallsThisTurn += 1;
             if (
               orchestration?.classifyValidationEnvironmentBlockers === true
-              && validationBlockedByEnvironment(result)
+              && validationBlockedByEnvironment(
+                result,
+                orchestration.excludePathPolicyValidationEnvironmentBlockers === true,
+              )
             ) {
               validationEnvironmentBlockedToolCallsThisTurn += 1;
             } else {
@@ -1827,6 +1902,7 @@ export class AgentRunner {
         output: modelVisibleToolError(failure),
         isError: true,
         failureClass: failure.failureClass,
+        failureCode: failure.code,
         workspaceChanged: false,
         ...(beforeCheckpoint?.gitTree === undefined ? {} : { gitTree: beforeCheckpoint.gitTree }),
       };
@@ -1860,6 +1936,7 @@ export class AgentRunner {
         output: modelVisibleToolError(failure),
         isError: true,
         failureClass: failure.failureClass,
+        failureCode: failure.code,
       };
     }
 

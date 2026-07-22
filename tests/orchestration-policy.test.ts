@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { z } from "zod";
 import type { ChatRequest, ChatResponse, Engine, Msg } from "../src/engines/types.ts";
 import {
+  AFFIRMATIVE_VALIDATION_REQUIRED_STOP_REASON,
   AgentRunner,
   EMPTY_COMPLETION_RETRY_FEEDBACK,
   EMPTY_COMPLETION_RETRY_STOP_REASON,
@@ -28,6 +29,7 @@ import { replayDeterministically } from "../src/kernel/replay.ts";
 import { RunSession } from "../src/kernel/run.ts";
 import { readTraceFile, semanticEvent } from "../src/kernel/trace.ts";
 import {
+  CAPABILITY_AWARE_VALIDATION_V20_STRATEGY,
   COMMENT_AWARE_V12_STRATEGY,
   COMMAND_VALIDATION_V7_STRATEGY,
   EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY,
@@ -240,6 +242,15 @@ function v19Config(overrides: Partial<WorkspaceProgressConfig> = {}): WorkspaceP
     ...v18Config(),
     strategy: ENVIRONMENT_BLOCKED_VALIDATION_V19_STRATEGY,
     validationEnvironmentBlockLimit: 2,
+    ...overrides,
+  };
+}
+
+function v20Config(overrides: Partial<WorkspaceProgressConfig> = {}): WorkspaceProgressConfig {
+  return {
+    ...v19Config(),
+    strategy: CAPABILITY_AWARE_VALIDATION_V20_STRATEGY,
+    validationDependencyRecoveryTurns: 2,
     ...overrides,
   };
 }
@@ -966,6 +977,189 @@ describe("workspace-progress orchestration policy", () => {
       action: "halt",
       reason: "validation_failure_exhausted",
     });
+  });
+
+  test("v20 persists and caps capability-aware dependency-recovery turns", () => {
+    const context = policyContext({
+      requiredDeliverablesSatisfied: true,
+      requiredDeliverablePaths: ["pipeline.py"],
+      affirmativeValidationCompleted: false,
+      consecutiveNoProgressTurns: 2,
+      consecutiveValidationEnvironmentBlockTurns: 2,
+      tools: [{ name: "bash", progressRole: "possible_workspace_write" }],
+    });
+    const policy = new WorkspaceProgressOrchestrationPolicy(v20Config());
+
+    const withoutCapability = policy.decide(context, EMPTY_TRACE_READER);
+    expect(withoutCapability).toMatchObject({
+      phase: "final_response",
+      reason: "validation_environment_blocked",
+      excludePathPolicyValidationEnvironmentBlockers: true,
+      validationDependencyRecoveryTurnsRemaining: 0,
+    });
+
+    const recovery = policy.decide({
+      ...context,
+      validationDependencyRecoveryAvailable: true,
+      validationDependencyRecoveryTurnsUsed: 0,
+    }, EMPTY_TRACE_READER);
+    expect(recovery).toMatchObject({
+      action: "continue",
+      phase: "validate",
+      reason: "validation_dependency_recovery",
+      offeredToolNames: ["bash"],
+      toolChoice: { name: "bash" },
+      toolMode: "validation_required",
+      excludePathPolicyValidationEnvironmentBlockers: true,
+      validationDependencyRecoveryTurnsRemaining: 2,
+    });
+    expect(recovery.control).toContain("supporting runtime or network capability");
+    expect(recovery.control).toContain("timeout_ms as high as 600000");
+    expect(recovery.control).toContain("path-policy violations are repairable command errors");
+
+    const withoutBash = policy.decide({
+      ...context,
+      validationDependencyRecoveryAvailable: true,
+      validationDependencyRecoveryTurnsUsed: 0,
+      tools: [{ name: "inspect", progressRole: "none" }],
+    }, EMPTY_TRACE_READER);
+    expect(withoutBash).toMatchObject({
+      phase: "final_response",
+      reason: "validation_environment_blocked",
+      offeredToolNames: [],
+      toolMode: "none",
+      validationDependencyRecoveryTurnsRemaining: 0,
+    });
+
+    const installCompleted = policy.decide({
+      ...context,
+      consecutiveNoProgressTurns: 3,
+      consecutiveValidationEnvironmentBlockTurns: 0,
+      validationDependencyRecoveryAvailable: true,
+      validationDependencyRecoveryTurnsUsed: 1,
+    }, EMPTY_TRACE_READER);
+    expect(installCompleted).toMatchObject({
+      phase: "validate",
+      reason: "validation_dependency_recovery",
+      validationDependencyRecoveryTurnsRemaining: 1,
+    });
+    expect(installCompleted.control).toContain("combine bootstrap and focused fail-loud validation");
+
+    const exhausted = policy.decide({
+      ...context,
+      consecutiveNoProgressTurns: 4,
+      consecutiveValidationEnvironmentBlockTurns: 0,
+      validationDependencyRecoveryAvailable: true,
+      validationDependencyRecoveryTurnsUsed: 2,
+    }, EMPTY_TRACE_READER);
+    expect(exhausted).toMatchObject({
+      phase: "work",
+      completionRequiresAffirmativeValidation: true,
+      validationDependencyRecoveryTurnsRemaining: 0,
+    });
+    expect(exhausted.reason).not.toBe("validation_environment_blocked");
+
+    const blockedAfterExhaustion = policy.decide({
+      ...context,
+      consecutiveNoProgressTurns: 6,
+      consecutiveValidationEnvironmentBlockTurns: 2,
+      validationDependencyRecoveryAvailable: true,
+      validationDependencyRecoveryTurnsUsed: 2,
+    }, EMPTY_TRACE_READER);
+    expect(blockedAfterExhaustion).toMatchObject({
+      phase: "final_response",
+      reason: "validation_environment_blocked",
+      toolMode: "none",
+      validationDependencyRecoveryTurnsRemaining: 0,
+    });
+  });
+
+  test("v20 preserves assertion-failure recovery after dependency recovery is exhausted", () => {
+    const decision = new WorkspaceProgressOrchestrationPolicy(v20Config()).decide(policyContext({
+      requiredDeliverablesSatisfied: true,
+      requiredDeliverablePaths: ["pipeline.py"],
+      affirmativeValidationCompleted: false,
+      consecutiveNoProgressTurns: 4,
+      consecutiveValidationFailureTurns: 1,
+      consecutiveValidationEnvironmentBlockTurns: 0,
+      validationDependencyRecoveryAvailable: true,
+      validationDependencyRecoveryTurnsUsed: 2,
+      tools: [{ name: "bash", progressRole: "possible_workspace_write" }],
+    }), EMPTY_TRACE_READER);
+
+    expect(decision).toMatchObject({
+      action: "continue",
+      phase: "validate",
+      reason: "validation_failure_retry",
+      validationDependencyRecoveryTurnsRemaining: 0,
+    });
+    expect(decision.reason).not.toBe("validation_environment_blocked");
+  });
+
+  test("v20 reserves the last request while permitting one penultimate recovery", () => {
+    const context = policyContext({
+      maxTurns: 8,
+      requiredDeliverablesSatisfied: true,
+      requiredDeliverablePaths: ["pipeline.py"],
+      affirmativeValidationCompleted: false,
+      consecutiveNoProgressTurns: 2,
+      consecutiveValidationEnvironmentBlockTurns: 2,
+      validationDependencyRecoveryAvailable: true,
+      validationDependencyRecoveryTurnsUsed: 0,
+      tools: [{ name: "bash", progressRole: "possible_workspace_write" }],
+    });
+    const policy = new WorkspaceProgressOrchestrationPolicy(v20Config());
+
+    const penultimate = policy.decide({ ...context, turn: 7 }, EMPTY_TRACE_READER);
+    expect(penultimate).toMatchObject({
+      phase: "validate",
+      reason: "validation_dependency_recovery",
+      offeredToolNames: ["bash"],
+      toolChoice: { name: "bash" },
+      validationDependencyRecoveryTurnsRemaining: 1,
+      finalResponseReserved: false,
+    });
+    expect(penultimate.control).toContain("one later request is reserved");
+
+    const last = policy.decide({ ...context, turn: 8 }, EMPTY_TRACE_READER);
+    expect(last).toMatchObject({
+      phase: "final_response",
+      reason: "validation_environment_blocked",
+      offeredToolNames: [],
+      toolMode: "none",
+      validationDependencyRecoveryTurnsRemaining: 0,
+      finalResponseReserved: true,
+    });
+
+    const afterPenultimateInstall = policy.decide({
+      ...context,
+      turn: 8,
+      consecutiveNoProgressTurns: 3,
+      consecutiveValidationEnvironmentBlockTurns: 0,
+      validationDependencyRecoveryTurnsUsed: 1,
+    }, EMPTY_TRACE_READER);
+    expect(afterPenultimateInstall).toMatchObject({
+      phase: "final_response",
+      reason: "final_response_reserve",
+      offeredToolNames: [],
+      toolMode: "none",
+      validationDependencyRecoveryTurnsRemaining: 0,
+      finalResponseReserved: true,
+    });
+    expect(afterPenultimateInstall.reason).not.toBe("validation_environment_blocked");
+
+    const existingFinalReserve = policy.decide({
+      ...context,
+      turn: 7,
+      affirmativeValidationCompleted: true,
+    }, EMPTY_TRACE_READER);
+    expect(existingFinalReserve).toMatchObject({
+      phase: "final_response",
+      finalResponseReserved: true,
+      offeredToolNames: [],
+      toolMode: "none",
+    });
+    expect(existingFinalReserve.reason).not.toBe("validation_dependency_recovery");
   });
 
   test("v8 constrains missing explicit paths without exhausting legacy interventions", () => {
@@ -3665,5 +3859,343 @@ describe("workspace-progress orchestration", () => {
     expect(engineCalls).toBe(4);
     expect(liveToolCalls).toBe(3);
     expect((await readTraceFile(replay.tracePath)).map(semanticEvent)).toEqual(events.map(semanticEvent));
+  });
+
+  test("v20 keeps path-policy errors out of environment blocks and replays bounded recovery", async () => {
+    const dataDirectory = await temporaryDirectory("gapmeter-v20-capability-data-");
+    const replayDataDirectory = await temporaryDirectory("gapmeter-v20-capability-replay-");
+    const workspace = await temporaryDirectory("gapmeter-v20-capability-workspace-");
+    await initializeGitRepository(workspace);
+    const requests: ChatRequest[] = [];
+    let engineCalls = 0;
+    let liveToolCalls = 0;
+    const responses: ChatResponse[] = [
+      {
+        toolCalls: [{
+          name: "bash",
+          argsJson: JSON.stringify({ command: "printf 'done\\n' > answer.txt" }),
+          callId: "write-answer-v20",
+        }],
+        usage: { inputTokens: 10, outputTokens: 4 },
+        stopReason: "tool_use",
+        raw: { turn: 1 },
+      },
+      {
+        toolCalls: [{
+          name: "bash",
+          argsJson: JSON.stringify({ command: "/usr/local/bin/python3 -c 'assert True'" }),
+          callId: "path-policy-error",
+        }],
+        usage: { inputTokens: 10, outputTokens: 4 },
+        stopReason: "tool_use",
+        raw: { turn: 2 },
+      },
+      {
+        toolCalls: [{
+          name: "bash",
+          argsJson: JSON.stringify({ command: "python3 -c 'import required_runtime'" }),
+          callId: "missing-dependency-v20-1",
+        }],
+        usage: { inputTokens: 10, outputTokens: 4 },
+        stopReason: "tool_use",
+        raw: { turn: 3 },
+      },
+      {
+        toolCalls: [{
+          name: "bash",
+          argsJson: JSON.stringify({ command: "python3 -c 'import required_runtime'" }),
+          callId: "missing-dependency-v20-2",
+        }],
+        usage: { inputTokens: 10, outputTokens: 4 },
+        stopReason: "tool_use",
+        raw: { turn: 4 },
+      },
+      {
+        toolCalls: [{
+          name: "bash",
+          argsJson: JSON.stringify({ command: "python3 -m pip install required_runtime" }),
+          callId: "dependency-recovery-install",
+        }],
+        usage: { inputTokens: 10, outputTokens: 4 },
+        stopReason: "tool_use",
+        raw: { turn: 5 },
+      },
+      {
+        toolCalls: [{
+          name: "bash",
+          argsJson: JSON.stringify({ command: "python3 -c 'import required_runtime; print(\"ready\")'" }),
+          callId: "dependency-recovery-import-only",
+        }],
+        usage: { inputTokens: 10, outputTokens: 4 },
+        stopReason: "tool_use",
+        raw: { turn: 6 },
+      },
+      {
+        toolCalls: [{
+          name: "bash",
+          argsJson: JSON.stringify({ command: "python3 -c 'import required_runtime; assert 2 + 2 == 4'" }),
+          callId: "post-recovery-acceptance-validation",
+        }],
+        usage: { inputTokens: 10, outputTokens: 5 },
+        stopReason: "tool_use",
+        raw: { turn: 7 },
+      },
+      {
+        text: "Created answer.txt and completed focused acceptance validation.",
+        usage: { inputTokens: 10, outputTokens: 9 },
+        stopReason: "end_turn",
+        raw: { turn: 8 },
+      },
+    ];
+    const engine: Engine = {
+      id: "v20-capability-script",
+      model: "v20-capability-script-1",
+      async chat(request): Promise<ChatResponse> {
+        requests.push(structuredClone(request));
+        const response = responses[engineCalls];
+        engineCalls += 1;
+        if (!response) throw new Error("Unexpected extra model call");
+        return response;
+      },
+    };
+    const bashTool = defineTool({
+      name: "bash",
+      description: "Write or validate the requested deliverable.",
+      sideEffect: "workspace",
+      progressRole: "possible_workspace_write",
+      inputSchema: z.object({ command: z.string() }).strict(),
+      execute: async (input, context) => {
+        liveToolCalls += 1;
+        if (input.command.includes("answer.txt")) {
+          await writeFile(join(context.workspace, "answer.txt"), "done\n", "utf8");
+          return { output: "exit_code: 0\nstdout:\nupdated\n" };
+        }
+        if (input.command.startsWith("/usr/local/")) {
+          throw new ToolExecutionError("Path escapes the workspace", {
+            failureClass: "permission",
+            code: "WORKSPACE_ESCAPE",
+            output: "The absolute executable path is outside the workspace jail.",
+          });
+        }
+        if (input.command.includes("pip install")) {
+          return { output: "exit_code: 0\nstdout:\ninstalled\n" };
+        }
+        if (input.command.includes("print(\"ready\")")) {
+          return { output: "exit_code: 0\nstdout:\nready\n" };
+        }
+        if (input.command.includes("assert 2 + 2 == 4")) {
+          return { output: "exit_code: 0\nstdout:\nvalidated\n" };
+        }
+        if (input.command.includes("required_runtime")) {
+          throw new ToolExecutionError("Shell command failed with exit code 1", {
+            failureClass: "semantic",
+            code: "BASH_NONZERO_EXIT",
+            output: "exit_code: 1\nstderr:\nModuleNotFoundError: No module named 'required_runtime'\n",
+          });
+        }
+        return { output: "exit_code: 0\nstdout:\nvalidated\n" };
+      },
+    });
+    const orchestration = v20Config();
+    const instruction = "Write a file answer.txt containing exactly done followed by a newline.";
+    const session = await RunSession.create({
+      dataDirectory,
+      instruction,
+      engine: engine.id,
+      model: engine.model,
+      workspace,
+      resolvedConfig: {
+        params: { maxTokens: 1_000 },
+        limits: { maxTurns: 8 },
+        allowNetwork: true,
+        orchestration,
+      },
+    });
+    const checkpointManager = new GitCheckpointManager({
+      workspace,
+      runId: session.id,
+      dataDirectory,
+    });
+    const run = await new AgentRunner({
+      session,
+      engine,
+      tools: [bashTool],
+      workspace,
+      system: "Create the requested deliverable and validate it when its runtime is available.",
+      instruction,
+      params: { maxTokens: 1_000 },
+      maxTurns: 8,
+      orchestration,
+      allowNetwork: true,
+      checkpointManager,
+    }).run();
+
+    expect(run).toMatchObject({
+      status: "completed",
+      turns: 8,
+      text: "Created answer.txt and completed focused acceptance validation.",
+    });
+    expect(engineCalls).toBe(8);
+    expect(liveToolCalls).toBe(7);
+    expect(requests[7]?.tools).toEqual([]);
+
+    const events = await readTraceFile(session.writer.path);
+    const modelRequests = events.filter(
+      (event): event is KernelEvent<EventPayload<"model.request">> => event.type === "model.request",
+    );
+    expect(modelRequests[4]?.payload.orchestration).toMatchObject({
+      phase: "validate",
+      reason: "validation_dependency_recovery",
+      validationDependencyRecoveryAvailable: true,
+      validationDependencyRecoveryTurnsUsed: 0,
+      validationDependencyRecoveryTurnsRemaining: 2,
+      excludePathPolicyValidationEnvironmentBlockers: true,
+    });
+    expect(modelRequests[5]?.payload.orchestration).toMatchObject({
+      phase: "validate",
+      reason: "validation_dependency_recovery",
+      consecutiveValidationEnvironmentBlockTurns: 0,
+      validationDependencyRecoveryTurnsUsed: 1,
+      validationDependencyRecoveryTurnsRemaining: 1,
+    });
+    expect(modelRequests[6]?.payload.orchestration).toMatchObject({
+      phase: "work",
+      completionRequiresAffirmativeValidation: true,
+      validationDependencyRecoveryTurnsUsed: 2,
+      validationDependencyRecoveryTurnsRemaining: 0,
+    });
+    expect(modelRequests[6]?.payload.orchestration?.reason).not.toBe("validation_environment_blocked");
+    const ends = turnEnds(events);
+    expect(ends.slice(0, 7).map((event) => ({
+      validationFailures: event.consecutiveValidationFailureTurns,
+      environmentBlocks: event.consecutiveValidationEnvironmentBlockTurns,
+      recoveryTurnsUsed: event.validationDependencyRecoveryTurnsUsed,
+    }))).toEqual([
+      { validationFailures: 0, environmentBlocks: 0, recoveryTurnsUsed: 0 },
+      { validationFailures: 1, environmentBlocks: 0, recoveryTurnsUsed: 0 },
+      { validationFailures: 0, environmentBlocks: 1, recoveryTurnsUsed: 0 },
+      { validationFailures: 0, environmentBlocks: 2, recoveryTurnsUsed: 0 },
+      { validationFailures: 0, environmentBlocks: 0, recoveryTurnsUsed: 1 },
+      { validationFailures: 0, environmentBlocks: 0, recoveryTurnsUsed: 2 },
+      { validationFailures: 0, environmentBlocks: 0, recoveryTurnsUsed: 2 },
+    ]);
+    expect(ends[5]).toMatchObject({ affirmativeValidationCompleted: false });
+    expect(ends[6]).toMatchObject({ affirmativeValidationCompleted: true });
+
+    const replay = await replayDeterministically({
+      sourceTracePath: session.writer.path,
+      targetDataDirectory: replayDataDirectory,
+      tools: [bashTool],
+    });
+    expect(replay.run).toMatchObject({ status: run.status, turns: run.turns, text: run.text });
+    expect(engineCalls).toBe(8);
+    expect(liveToolCalls).toBe(7);
+    expect((await readTraceFile(replay.tracePath)).map(semanticEvent)).toEqual(events.map(semanticEvent));
+  });
+
+  test("v20 preserves recovery usage and accepts a truthful last-turn status across resume", async () => {
+    const dataDirectory = await temporaryDirectory("gapmeter-v20-recovery-resume-data-");
+    const workspace = await temporaryDirectory("gapmeter-v20-recovery-resume-workspace-");
+    await writeFile(join(workspace, "answer.txt"), "done\n", "utf8");
+    const orchestration = v20Config();
+    const instruction = "Write a file answer.txt containing exactly done followed by a newline.";
+    const session = await RunSession.create({
+      dataDirectory,
+      instruction,
+      engine: "v20-recovery-resume-script",
+      model: "v20-recovery-resume-script-1",
+      workspace,
+      resolvedConfig: {
+        params: { maxTokens: 1_000 },
+        limits: { maxTurns: 2 },
+        allowNetwork: true,
+        orchestration,
+      },
+    });
+    await session.startTurn(1);
+    await session.bus.emit({
+      type: "model.response",
+      payload: { text: "Runtime validation is still unavailable.", stopReason: "end_turn" },
+    });
+    await session.bus.emit({
+      type: "turn.end",
+      payload: {
+        turn: 1,
+        stopReason: AFFIRMATIVE_VALIDATION_REQUIRED_STOP_REASON,
+        toolCalls: 0,
+        workspaceChanged: false,
+        workspaceDiffersFromBaseline: true,
+        consecutiveNoProgressTurns: 3,
+        consecutiveValidationFailureTurns: 0,
+        consecutiveValidationEnvironmentBlockTurns: 0,
+        validationDependencyRecoveryTurnsUsed: 1,
+        requiredDeliverablesSatisfied: true,
+        satisfiedDeliverablePaths: ["answer.txt"],
+        affirmativeValidationCompleted: false,
+        emptyCompletionRetriesUsed: 0,
+        finalizationInterventions: 0,
+      },
+    });
+    await session.pause("simulated safe restart after one dependency recovery turn");
+
+    let engineCalls = 0;
+    let liveToolCalls = 0;
+    const engine: Engine = {
+      id: "v20-recovery-resume-script",
+      model: "v20-recovery-resume-script-1",
+      async chat(): Promise<ChatResponse> {
+        engineCalls += 1;
+        return {
+          text: "Created answer.txt, but acceptance validation is not passing.",
+          usage: { inputTokens: 10, outputTokens: 9 },
+          stopReason: "end_turn",
+          raw: { resumed: true },
+        };
+      },
+    };
+    const bashTool = defineTool({
+      name: "bash",
+      description: "Run a workspace command.",
+      sideEffect: "workspace",
+      progressRole: "possible_workspace_write",
+      inputSchema: z.object({ command: z.string() }).strict(),
+      execute: async () => {
+        liveToolCalls += 1;
+        return { output: "unexpected" };
+      },
+    });
+    const resumed = await RunSession.resume(session.writer.path);
+    const run = await new AgentRunner({
+      session: resumed,
+      engine,
+      tools: [bashTool],
+      workspace: resumed.workspace,
+      system: "Finish honestly after bounded validation recovery.",
+      instruction,
+      params: { maxTokens: 1_000 },
+      maxTurns: 2,
+      orchestration,
+      allowNetwork: true,
+    }).run();
+
+    expect(run).toMatchObject({
+      status: "completed",
+      turns: 2,
+      text: "Created answer.txt, but acceptance validation is not passing.",
+    });
+    expect(engineCalls).toBe(1);
+    expect(liveToolCalls).toBe(0);
+    const events = await readTraceFile(session.writer.path);
+    const resumedRequest = events.filter(
+      (event): event is KernelEvent<EventPayload<"model.request">> => event.type === "model.request",
+    ).at(-1);
+    expect(resumedRequest?.payload.toolsOffered).toEqual([]);
+    expect(resumedRequest?.payload.orchestration).toMatchObject({
+      phase: "final_response",
+      reason: "final_response_reserve",
+      validationDependencyRecoveryTurnsUsed: 1,
+      validationDependencyRecoveryTurnsRemaining: 0,
+    });
+    expect(turnEnds(events).at(-1)?.validationDependencyRecoveryTurnsUsed).toBe(1);
   });
 });

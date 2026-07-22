@@ -5,6 +5,7 @@ import {
   type AgentContextConfig,
 } from "./context-assembly.ts";
 import {
+  CAPABILITY_AWARE_VALIDATION_V20_STRATEGY,
   COMMENT_AWARE_V12_STRATEGY,
   COMMAND_VALIDATION_V7_STRATEGY,
   EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY,
@@ -239,7 +240,8 @@ function recordedOrchestrationConfig(
 ): WorkspaceProgressConfig | undefined {
   const value = recordValue(resolvedConfig.orchestration);
   return (
-    value?.strategy === ENVIRONMENT_BLOCKED_VALIDATION_V19_STRATEGY
+    value?.strategy === CAPABILITY_AWARE_VALIDATION_V20_STRATEGY
+    || value?.strategy === ENVIRONMENT_BLOCKED_VALIDATION_V19_STRATEGY
     || value?.strategy === INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY
     || value?.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY
     || value?.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
@@ -363,6 +365,7 @@ export async function replayDeterministically(options: DeterministicReplayOption
   const context = recordedContextConfig(start.payload.resolvedConfig);
   const orchestration = recordedOrchestrationConfig(start.payload.resolvedConfig);
   const recordedParams = recordValue(start.payload.resolvedConfig.params);
+  const allowNetwork = start.payload.resolvedConfig.allowNetwork === true;
 
   const runner = new AgentRunner({
     session,
@@ -376,6 +379,7 @@ export async function replayDeterministically(options: DeterministicReplayOption
     ...(maxUsd === undefined ? {} : { maxUsd }),
     ...(context === undefined ? {} : { context }),
     ...(orchestration === undefined ? {} : { orchestration }),
+    allowNetwork,
     costForResponse: () => tape.peek("model.response").cost ?? {},
     signal: replayAbort.signal,
     shouldEmitBudgetTick: () => tape.nextType === "budget.tick",

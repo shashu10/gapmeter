@@ -6,6 +6,7 @@ import { join } from "node:path";
 import {
   DEFAULT_LOCAL_SYSTEM_PROMPT,
   LOCAL_RUN_GUIDANCE,
+  NETWORK_ENABLED_GUIDANCE,
   resolveSystemPrompt,
 } from "../../src/run/prompt.ts";
 
@@ -82,6 +83,29 @@ describe("local agent guidance", () => {
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
+  });
+
+  test("advertises dependency recovery only when network access is explicitly enabled", async () => {
+    const disabled = await resolveSystemPrompt({
+      engineId: "grok-4.5",
+      allowNetwork: false,
+    });
+    const enabled = await resolveSystemPrompt({
+      engineId: "grok-4.5",
+      allowNetwork: true,
+    });
+
+    expect(disabled.content).toBe(DEFAULT_LOCAL_SYSTEM_PROMPT);
+    expect(disabled.content).not.toContain("## Enabled run capabilities");
+    expect(enabled.content).toContain("## Enabled run capabilities");
+    for (const guidance of NETWORK_ENABLED_GUIDANCE) {
+      expect(enabled.content).toContain(`- ${guidance}`);
+    }
+    expect(enabled.content).toContain("such as `uv` through PATH");
+    expect(enabled.content).toContain("prefer a transient `uv run --with PACKAGE ...`");
+    expect(enabled.content).toContain("bounded `timeout_ms` (up to 600000)");
+    expect(enabled.content).toContain("Do not use network access to search for benchmark solutions");
+    expect(enabled.systemHash).not.toBe(disabled.systemHash);
   });
 
   test("keeps specification-derived interface validation in the removable benchmark fragment", async () => {

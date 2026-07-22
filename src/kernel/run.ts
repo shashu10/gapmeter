@@ -177,6 +177,7 @@ export class RunSession {
       | "workspaceDiffersFromBaseline"
       | "consecutiveNoProgressTurns"
       | "consecutiveValidationFailureTurns"
+      | "validationDependencyRecoveryTurnsUsed"
       | "emptyCompletionRetriesUsed"
       | "finalizationInterventions"
     > = {},
