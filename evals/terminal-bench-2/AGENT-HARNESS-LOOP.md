@@ -157,6 +157,7 @@ envelope:
 env -u ANTHROPIC_API_KEY npx --yes bun run eval:harbor -- \
   --engine claude-haiku \
   --preset smoke \
+  --execution-profile contained \
   --jobs-dir "$GAPMETER_JOB_DIR" \
   --print-config |
   jq -e '
@@ -202,6 +203,7 @@ filtered JSON must show exactly one task and the pinned Haiku model:
 env -u ANTHROPIC_API_KEY npx --yes bun run eval:harbor -- \
   --engine claude-haiku \
   --preset smoke \
+  --execution-profile contained \
   --task "$GAPMETER_TASK" \
   --jobs-dir "$GAPMETER_JOB_DIR" \
   --print-config |
@@ -278,6 +280,7 @@ preflight succeeds:
 npx --yes bun run eval:harbor -- \
   --engine claude-haiku \
   --preset smoke \
+  --execution-profile contained \
   --jobs-dir "$GAPMETER_JOB_DIR"
 ```
 
@@ -288,6 +291,7 @@ For a later ladder rung, use the explicit task override after the Section 3
 npx --yes bun run eval:harbor -- \
   --engine claude-haiku \
   --preset smoke \
+  --execution-profile contained \
   --task "$GAPMETER_TASK" \
   --jobs-dir "$GAPMETER_JOB_DIR"
 ```

@@ -4,24 +4,27 @@ This is the copy-paste runbook for Gapmeter's pinned, one-task Terminal-Bench 2
 integration test. Run every command from the Gapmeter repository root—the
 directory containing `package.json`.
 
-The generic runner composes four independent inputs:
+The generic runner composes five independent checked-in inputs plus an optional
+local dependency-cache mode:
 
 | Input | Selects | Default source |
 |---|---|---|
 | Benchmark | Dataset digest, task, attempts, concurrency, retries, and container | [`harbor-regex-log.json`](harbor-regex-log.json) |
 | Engine | Provider, exact model, API-key variable, pricing, and model limits | `profiles/<engine>.toml` |
-| Preset | Turn, output-token, USD, and network limits | `evals/harbor/presets/<preset>.json` |
+| Budget preset | Turn, output-token, and USD limits | `evals/harbor/presets/<preset>.json` |
+| Execution profile | Gapmeter agent network-command capability and canonical status | `evals/harbor/execution-profiles/<profile>.json` |
 | Prompt fragments | Optional benchmark-specific system guidance | `evals/harbor/prompts/<name>.md` |
 
 In short:
 
 ```text
-benchmark × engine × preset × prompt fragments → resolved Harbor config → one trial → fast analysis
+benchmark × engine × budget × execution × prompts × cache mode → resolved config + provenance → one trial → fast analysis
 ```
 
 The benchmark file is deliberately model-free: its `agents` list is empty.
-Choose a model with `--engine` and a resource envelope with `--preset`; do not
-create a copied Harbor config for each model.
+Choose a model with `--engine`, a resource envelope with `--preset`, and an
+agent capability boundary with `--execution-profile`; do not create a copied
+Harbor config for each combination.
 
 For this pinned Terminal-Bench configuration, the runner adds
 [`terminal-bench.md`](../harbor/prompts/terminal-bench.md) by default. This is
@@ -90,18 +93,24 @@ artifact matching the task container, including ARM64 containers on Apple
 Silicon. `validate:harbor` resolves a Haiku smoke configuration and asks Harbor
 to print-validate it; it does not start a trial or call a provider.
 
-## 3. See the available engines and presets
+## 3. See the available engines, budgets, and execution profiles
 
 ```sh
-npx --yes bun run eval:harbor -- --list-engines --list-presets --list-prompts
+npx --yes bun run eval:harbor -- \
+  --list-engines --list-presets --list-execution-profiles --list-prompts
 ```
 
 The two built-in presets are:
 
-| Preset | Turns | Output tokens per response | USD stop threshold | Network tools |
-|---|---:|---:|---:|---|
-| `smoke` | 16 | 4,096 | $0.15 | Disabled |
-| `success` | 128 | Engine profile default | $1,000 | Disabled |
+| Preset | Turns | Output tokens per response | USD stop threshold |
+|---|---:|---:|---:|
+| `smoke` | 16 | 4,096 | $0.15 |
+| `success` | 128 | Engine profile default | $1,000 |
+
+The default `contained` execution profile denies network-oriented commands
+through Gapmeter policy; it does not provide Docker egress isolation. The
+explicit `networked` profile enables those commands and marks the run
+noncanonical.
 
 `success` is intentionally permissive and potentially expensive. The USD value
 is a stop threshold checked after each provider response, not a prepaid budget
@@ -115,6 +124,7 @@ Preview the fully resolved configuration without running a task:
 npx --yes bun run eval:harbor -- \
   --engine claude-haiku \
   --preset smoke \
+  --execution-profile contained \
   --print-config
 ```
 
@@ -156,6 +166,7 @@ For a success-first Sonnet baseline:
 npx --yes bun run eval:harbor -- \
   --engine claude-sonnet \
   --preset success \
+  --execution-profile contained \
   --analyze
 ```
 
@@ -171,6 +182,7 @@ engine:
 npx --yes bun run eval:harbor -- \
   --engine kimi-k3 \
   --preset success \
+  --execution-profile contained \
   --analyze
 ```
 
@@ -184,13 +196,16 @@ For a cheap Haiku plumbing run instead:
 npx --yes bun run eval:harbor -- \
   --engine claude-haiku \
   --preset smoke \
+  --execution-profile contained \
   --analyze
 ```
 
-Every live invocation writes an ignored `resolved-harbor-config.json` inside
-its jobs directory. The file records exactly what ran, contains only the API-key
-environment placeholder, and must never contain the secret value. Do not reuse
-a non-empty jobs directory.
+Every live invocation writes ignored `resolved-harbor-config.json` and
+`resolved-run-provenance.json` artifacts inside its jobs directory. Together
+they record exactly what ran, the network-policy boundary, cache mode, and
+execution-environment status. They contain only the API-key environment
+placeholder and must never contain the secret value. Do not reuse a non-empty
+jobs directory.
 
 The default command above uses the `terminal-bench` prompt fragment. To run the
 same task with only Gapmeter's general production guidance, remove all eval
@@ -200,6 +215,7 @@ fragments without editing any tracked file:
 npx --yes bun run eval:harbor -- \
   --engine claude-sonnet \
   --preset success \
+  --execution-profile contained \
   --no-prompt-fragments \
   --analyze
 ```
@@ -211,6 +227,7 @@ To compose one or more named fragments explicitly, repeat
 npx --yes bun run eval:harbor -- \
   --engine claude-sonnet \
   --preset success \
+  --execution-profile contained \
   --prompt-fragment terminal-bench \
   --analyze
 ```
@@ -228,6 +245,7 @@ runner accepts:
 npx --yes bun run eval:harbor -- \
   --engine claude-sonnet \
   --preset success \
+  --execution-profile contained \
   --max-turns 64 \
   --max-tokens profile \
   --max-usd 100 \
@@ -237,6 +255,8 @@ npx --yes bun run eval:harbor -- \
 ```
 
 - `--max-tokens` accepts a positive integer or `profile`.
+- `--execution-profile` selects a checked-in capability boundary independently
+  from the budget preset.
 - `--task` changes the one selected task while retaining the pinned dataset.
 - `--jobs-dir` must be new or empty.
 - `--env-file` selects an alternative ignored secret file; it defaults to
@@ -246,6 +266,11 @@ npx --yes bun run eval:harbor -- \
   for an ordered stack.
 - `--no-prompt-fragments` removes all benchmark-specific prompt guidance.
 - `--print-config` resolves and validates without starting a trial.
+
+For migration only, deprecated `--allow-network` and `--no-allow-network` map
+to `--execution-profile networked` and `--execution-profile contained`. The
+runner emits a warning, and rejects a legacy flag paired with a conflicting
+explicit profile.
 
 Record overrides when comparing results. A benchmark, engine, or preset change
 creates a different experiment even if the task name is unchanged.

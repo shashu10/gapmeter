@@ -28,12 +28,12 @@ The first local-kernel vertical slice is working:
   Git checkpoints, cost limits, and replayable traces.
 
 The narrow Harbor integration is working: a generic runner composes a static
-Terminal-Bench task, any checked-in engine profile, and a reusable budget
-preset; it retains the resolved configuration and replay evidence for each
-trial. The headless session server, matrix reports, and published benchmark
-rows remain under construction. No benchmark claims are published yet. See the
-evidence-gated [roadmap](docs/roadmap.md) for the build order and acceptance
-criteria.
+Terminal-Bench task, any checked-in engine profile, a reusable budget preset,
+and an explicit execution profile; it retains the resolved configuration,
+provenance, and replay evidence for each trial. The headless session server,
+matrix reports, and published benchmark rows remain under construction. No
+benchmark claims are published yet. See the evidence-gated
+[roadmap](docs/roadmap.md) for the build order and acceptance criteria.
 
 ## Development
 
@@ -53,7 +53,8 @@ npx bun src/cli.ts doctor
 npx bun src/cli.ts run --workspace ../snake-game --init \
   "Build a playable Snake game using HTML, CSS, and JavaScript."
 npx bun run build:linux
-npx bun run eval:harbor -- --list-engines --list-presets
+npx bun run eval:harbor -- \
+  --list-engines --list-presets --list-execution-profiles
 npx bun run --silent analyze:harbor path/to/harbor/jobs-directory
 npx bun src/cli.ts trace path/to/run.jsonl
 npx bun src/cli.ts replay path/to/run.jsonl --data-dir /tmp/gapmeter-replay
@@ -91,21 +92,23 @@ uv-managed Python runtime:
 npx bun run eval:harbor -- \
   --engine grok-4.5 \
   --preset success-responsive \
+  --execution-profile networked \
   --task terminal-bench/torch-tensor-parallelism \
   --cache-dependencies \
   --analyze
 ```
 
-The two default host locations are
-`~/.cache/harbor/uv-linux-amd64` for packages and its
-`~/.cache/harbor/uv-linux-amd64-python` sibling for Python installations. They
-remain outside Git. Different package or Python versions accumulate over time,
-so ML and CUDA workloads can make this cache several gigabytes or more. Skip
-`--cache-dependencies` for one-off runs, and check its size occasionally:
+The two architecture-neutral default host locations are
+`~/.cache/harbor/gapmeter-uv-shared-local` for packages and its
+`~/.cache/harbor/gapmeter-uv-shared-local-python` sibling for Python
+installations. They remain outside Git. Different platform, package, and Python
+artifacts can accumulate over time, so ML and CUDA workloads can make this
+cache several gigabytes or more. Skip `--cache-dependencies` for one-off runs,
+and check its size occasionally:
 
 ```sh
-du -sh ~/.cache/harbor/uv-linux-amd64 \
-  ~/.cache/harbor/uv-linux-amd64-python
+du -sh ~/.cache/harbor/gapmeter-uv-shared-local \
+  ~/.cache/harbor/gapmeter-uv-shared-local-python
 ```
 
 When it grows too large, wait for all Harbor jobs to finish, then clean the
@@ -113,13 +116,15 @@ package cache and managed Python installations. The next cached run will simply
 download what it needs again:
 
 ```sh
-uv cache clean --cache-dir ~/.cache/harbor/uv-linux-amd64
+uv cache clean --cache-dir ~/.cache/harbor/gapmeter-uv-shared-local
 uv python uninstall --all \
-  --install-dir ~/.cache/harbor/uv-linux-amd64-python
+  --install-dir ~/.cache/harbor/gapmeter-uv-shared-local-python
 ```
 
-The cache is writable by benchmark code. Do not store secrets in either
-directory; remove both caches after running tasks you do not trust. See the
+The cache is writable by benchmark code and is always labeled
+`shared-writable-local-noncanonical` in run provenance. It must not be used for
+canonical or published comparisons. Do not store secrets in either directory;
+remove both caches after running tasks you do not trust. See the
 [benchmarking guide](docs/benchmarking.md) for the complete behavior and safety
 notes.
 

@@ -12,26 +12,36 @@ because they are inconvenient.
 
 ## Composition model
 
-Gapmeter does not maintain one Harbor job JSON for every model and budget
-combination. The generic runner composes four versioned inputs:
+Gapmeter does not maintain one Harbor job JSON for every model, budget, and
+execution combination. The generic runner composes five versioned inputs and
+one optional local-state mode:
 
 | Dimension | Owns | Current default |
 |---|---|---|
 | Benchmark | Dataset and digest, task, attempts, concurrency, retries, container | [`harbor-schemelike-metacircular-eval.json`](../evals/terminal-bench-2-1/harbor-schemelike-metacircular-eval.json) |
 | Engine | Vendor provenance, API adapter, exact model, endpoint, API-key variable, context/output defaults, pricing | `profiles/<engine>.toml` |
-| Preset | Turn, output-token, USD, and network envelope | `evals/harbor/presets/<preset>.json` |
+| Budget preset | Turn, output-token, and USD envelope | `evals/harbor/presets/<preset>.json` |
+| Execution profile | Gapmeter agent network-command capability and canonical status | `evals/harbor/execution-profiles/<profile>.json` |
 | Prompt fragments | Optional benchmark-specific system guidance | `evals/harbor/prompts/<name>.md` |
+| Dependency cache | Disabled, or writable host-shared local state | `--cache-dependencies [HOST_DIR]` |
 
 ```text
-benchmark × engine × preset × prompt fragments → resolved-harbor-config.json → Harbor job
+benchmark × engine × budget × execution × prompts × cache mode → resolved config + provenance → Harbor job
 ```
 
 The static benchmark has an empty `agents` list. At run time, the selected
 engine profile supplies exactly one Gapmeter agent and its provider-key
-placeholder. The preset supplies the operational limits. This separation makes
-engine comparisons auditable: changing `--engine claude-sonnet` to
-`--engine kimi-k3` does not silently change the dataset, task, attempts, or
-resource envelope.
+placeholder. The budget preset supplies the operational limits. The execution
+profile independently selects whether Gapmeter permits network-oriented
+commands. This separation makes engine comparisons auditable: changing
+`--engine claude-sonnet` to `--engine kimi-k3` does not silently change the
+dataset, task, attempts, resource envelope, or execution capability.
+
+The default `contained` execution profile sets Gapmeter's `allow_network` agent
+policy to false. This is command-policy enforcement, not Docker egress
+isolation; the run provenance states that boundary explicitly. The `networked`
+profile enables those commands for dependency-heavy local capability work and
+marks the run noncanonical.
 
 The default Terminal-Bench runner also composes the `terminal-bench` prompt
 fragment. The fragment is staged as data and appended to Gapmeter's base system
@@ -125,19 +135,26 @@ permission-restricted secret file.
 
 ## Catalog and non-billable preflight
 
-List the selectable engines, envelopes, and prompt fragments:
+List the selectable engines, budget envelopes, execution profiles, and prompt
+fragments:
 
 ```sh
-npx --yes bun run eval:harbor -- --list-engines --list-presets --list-prompts
+npx --yes bun run eval:harbor -- \
+  --list-engines --list-presets --list-execution-profiles --list-prompts
 ```
 
 The built-in presets currently resolve as follows:
 
-| Preset | Max turns | Max output tokens | USD stop threshold | Agent network |
-|---|---:|---:|---:|---|
-| `smoke` | 16 | 4,096 | $0.15 | Disabled |
-| `success` | 128 | Selected profile default | $1,000 | Disabled |
-| `success-responsive` | 128 | 16,384 | $1,000 | Disabled |
+| Preset | Max turns | Max output tokens | USD stop threshold |
+|---|---:|---:|---:|
+| `smoke` | 16 | 4,096 | $0.15 |
+| `success` | 128 | Selected profile default | $1,000 |
+| `success-responsive` | 128 | 16,384 | $1,000 |
+
+| Execution profile | Gapmeter agent network | Canonical |
+|---|---|---|
+| `contained` | Command-policy deny | Yes, when shared cache is disabled |
+| `networked` | Enabled | No |
 
 Preview the exact Harbor configuration before spending money:
 
@@ -145,6 +162,7 @@ Preview the exact Harbor configuration before spending money:
 npx --yes bun run eval:harbor -- \
   --engine claude-haiku \
   --preset smoke \
+  --execution-profile contained \
   --print-config
 ```
 
@@ -156,7 +174,7 @@ run:
 - one attempt, one concurrent trial, and zero retries;
 - exact provider/model and engine profile ID;
 - maximum turns, per-response output tokens, and USD stop threshold;
-- network policy;
+- execution profile and agent network policy;
 - ordered prompt-fragment names, contents, and SHA-256 digests; and
 - the API-key environment variable name, never its value.
 
@@ -196,13 +214,16 @@ analyze it immediately:
 npx --yes bun run eval:harbor -- \
   --engine claude-sonnet \
   --preset success-responsive \
+  --execution-profile contained \
   --analyze
 ```
 
 The runner prints all resolved identities and limits before Harbor starts. It
 creates a fresh timestamped jobs directory, writes
-`resolved-harbor-config.json` inside it, launches Harbor with the selected
-secret placeholder, and invokes the local fast analyzer after Harbor exits.
+`resolved-harbor-config.json` and `resolved-run-provenance.json` inside it,
+launches Harbor with the selected secret placeholder, and invokes the local
+fast analyzer after Harbor exits. The job name includes the execution profile
+and a `local-cache` suffix when shared cache state is enabled.
 
 The live run is billable. `--analyze` itself is offline and non-billable; it
 does not turn the preceding model run into a dry run.
@@ -214,22 +235,29 @@ download cache across otherwise isolated Docker trials:
 npx --yes bun run eval:harbor -- \
   --engine grok-4.5 \
   --preset success-responsive \
+  --execution-profile networked \
   --task terminal-bench/torch-tensor-parallelism \
   --cache-dependencies \
   --analyze
 ```
 
-The first run populates `~/.cache/harbor/uv-linux-amd64`; compatible later runs
-reuse its packages at `/root/.cache/uv` and its managed Python installations at
-`/root/.local/share/uv/python`. Pass a directory after `--cache-dependencies` to
-use another host location; the Python installations use its `-python` sibling.
-Keeping the two stores separate prevents `uv cache clean` from deleting the
-managed interpreter. This cache avoids repeated downloads but does not expose
-globally installed macOS packages to Linux and does not preserve the trial
-container. The absolute mounts are recorded in the resolved Harbor config, and
-the cache stays outside the repository and Git. Treat it as untrusted benchmark
-data: do not store secrets there, and delete both directories to force a clean
-download after running tasks you do not trust.
+The first run populates `~/.cache/harbor/gapmeter-uv-shared-local`; compatible
+later runs reuse its packages at `/root/.cache/uv` and its managed Python
+installations at `/root/.local/share/uv/python`. Pass a directory after
+`--cache-dependencies` to use another host location; the Python installations
+use its `-python` sibling. Keeping the two stores separate prevents
+`uv cache clean` from deleting the managed interpreter. The architecture-neutral
+name avoids incorrectly claiming the Docker worker is AMD64; uv may retain
+platform-specific artifacts inside the store.
+
+This cache avoids repeated downloads but does not expose globally installed
+macOS packages to Linux and does not preserve the trial container. The absolute
+mounts are recorded in the resolved Harbor config. Provenance labels the mode
+`shared-writable-local-noncanonical`, sets `writable` true and `canonical`
+false, and records both host sources and container targets. Treat it as
+untrusted benchmark data: never publish a cached run as canonical, do not store
+secrets there, and delete both directories to force a clean download after
+running tasks you do not trust.
 
 Run the exact same benchmark and preset against Kimi K3 by changing one flag:
 
@@ -237,6 +265,7 @@ Run the exact same benchmark and preset against Kimi K3 by changing one flag:
 npx --yes bun run eval:harbor -- \
   --engine kimi-k3 \
   --preset success \
+  --execution-profile contained \
   --analyze
 ```
 
@@ -246,6 +275,7 @@ Use a smaller envelope for plumbing checks:
 npx --yes bun run eval:harbor -- \
   --engine claude-haiku \
   --preset smoke \
+  --execution-profile contained \
   --analyze
 ```
 
@@ -276,6 +306,7 @@ a tracked benchmark:
 npx --yes bun run eval:harbor -- \
   --engine claude-sonnet \
   --preset success \
+  --execution-profile contained \
   --max-turns 64 \
   --max-tokens profile \
   --max-usd 100 \
@@ -287,16 +318,27 @@ npx --yes bun run eval:harbor -- \
 - `--max-turns` accepts a positive integer.
 - `--max-tokens` accepts a positive integer or `profile`.
 - `--max-usd` accepts a finite non-negative number.
+- `--execution-profile` selects a checked-in capability profile independently
+  of the budget preset.
 - `--task` changes the sole task while keeping the benchmark's pinned dataset.
 - `--jobs-dir` must identify a new or empty directory.
 - `--benchmark` selects another static, model-free Harbor benchmark.
-- `--cache-dependencies [HOST_DIR]` persists the Docker trial's `uv` download cache.
+- `--cache-dependencies [HOST_DIR]` enables writable, host-shared,
+  local/noncanonical `uv` state.
 - `--print-config` resolves and validates without running.
 
+Older scripts may temporarily keep `--allow-network` or
+`--no-allow-network`. The runner warns and maps them to
+`--execution-profile networked` or `--execution-profile contained`,
+respectively. Migrate to the profile flag; a legacy flag combined with a
+conflicting explicit execution profile is rejected.
+
 The runner refuses a non-empty jobs directory, preventing accidental mixing of
-trials. Its generated `resolved-harbor-config.json` is inside ignored `jobs/`
-and records the actual composition. Preserve it with the job evidence; do not
-promote it as a new source-of-truth benchmark definition.
+trials. Its generated `resolved-harbor-config.json` and
+`resolved-run-provenance.json` are inside ignored `jobs/` and record the actual
+composition, network enforcement boundary, cache mode, and aggregate execution
+environment status. Preserve them with the job evidence; do not promote either
+as a new source-of-truth benchmark definition.
 
 For fair comparisons, change one dimension at a time. If an override differs,
 name and report it; two runs using a preset name but different overrides do not
@@ -348,6 +390,7 @@ Keep the whole Harbor job directory. It must contain or collect:
 - job and trial `result.json` files;
 - Harbor's generated `lock.json`;
 - the runner's `resolved-harbor-config.json`;
+- the runner's `resolved-run-provenance.json`;
 - Gapmeter summary and native `gapmeter/traces/<run-id>.jsonl`;
 - the matching content-addressed `gapmeter/blobs/` directory;
 - Linux build manifest and task-container runtime manifest; and
