@@ -96,6 +96,9 @@ describe("local agent guidance", () => {
     expect(fragment).toContain("immutable literal");
     expect(fragment).toContain("independently from the original task text");
     expect(fragment).toContain("do not derive their identifiers or arguments from your generated schemas");
+    expect(fragment).toContain("Use `python3`");
+    expect(fragment).toContain("do not assume a `python` alias exists");
+    expect(DEFAULT_LOCAL_SYSTEM_PROMPT).not.toContain("do not assume a `python` alias exists");
     expect(DEFAULT_LOCAL_SYSTEM_PROMPT).not.toContain("generated schemas");
     expect(resolved.content).toContain(fragment.trim());
   });

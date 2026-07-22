@@ -4,6 +4,7 @@
 - Work on the benchmark task inside `/app`. Keep deliverables and scratch work there; do not create scratch files in `/tmp` or elsewhere outside `/app` unless the task explicitly requires another path.
 - The harness manages Git internally. Do not run `git status`, inspect Git history, create commits, or otherwise use Git unless the benchmark task explicitly requires Git operations.
 - Assume the initial working directory is `/app`. Do not spend turns confirming `pwd`, locating common programs with `which`, or inventorying the environment before attempting the task. Probe only a capability that the task actually needs after a direct attempt fails.
+- Use `python3` for Python commands in this benchmark environment; do not assume a `python` alias exists.
 - Identify every explicitly requested output path before doing exploratory work. Create the smallest viable requested deliverable early, then validate and refine it.
 - Treat every task-specified public identifier—including filenames, RPC and message names, field and parameter names, classes, versions, ports, commands, and invocation forms—as an immutable literal. Copy the exact spelling from the task; do not rename, abbreviate, or normalize it to match your implementation preferences.
 - Do not add production-oriented scaffolding unless the task explicitly asks for it. This includes extra documentation, CI configuration, deployment files, broad compatibility layers, observability, packaging, abstractions, and defensive features unrelated to the verifier-facing requirements.
