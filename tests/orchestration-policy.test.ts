@@ -31,6 +31,7 @@ import {
   COMMENT_AWARE_V12_STRATEGY,
   COMMAND_VALIDATION_V7_STRATEGY,
   EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY,
+  INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY,
   LEGACY_WORKSPACE_PROGRESS_STRATEGY,
   MATERIAL_DELIVERABLE_V10_STRATEGY,
   PATH_CONSTRAINED_V8_STRATEGY,
@@ -221,6 +222,14 @@ function v17Config(overrides: Partial<WorkspaceProgressConfig> = {}): WorkspaceP
   return {
     ...v16Config(),
     strategy: TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY,
+    ...overrides,
+  };
+}
+
+function v18Config(overrides: Partial<WorkspaceProgressConfig> = {}): WorkspaceProgressConfig {
+  return {
+    ...v17Config(),
+    strategy: INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY,
     ...overrides,
   };
 }
@@ -869,6 +878,37 @@ describe("workspace-progress orchestration policy", () => {
       EMPTY_TRACE_READER,
     );
     expect(v16.recoverTruncatedFinalResponse).toBeUndefined();
+  });
+
+  test("v18 requires independent post-mutation validation without changing v17", () => {
+    const context = policyContext({
+      requiredDeliverablesSatisfied: true,
+      requiredDeliverablePaths: ["answer.txt"],
+      affirmativeValidationCompleted: false,
+      tools: [
+        { name: "bash", progressRole: "possible_workspace_write" },
+        { name: "write_file", progressRole: "direct_workspace_write" },
+      ],
+    });
+    const v18 = new WorkspaceProgressOrchestrationPolicy(v18Config()).decide(
+      context,
+      EMPTY_TRACE_READER,
+    );
+    expect(v18).toMatchObject({
+      requireIndependentPostMutationValidation: true,
+      rejectOngoingActionCompletion: true,
+      recoverTruncatedFinalResponse: true,
+      requireSpecificationAnchoredValidation: true,
+    });
+    expect(v18.control).toContain("INDEPENDENT VALIDATION");
+
+    const v17 = new WorkspaceProgressOrchestrationPolicy(v17Config()).decide(
+      context,
+      EMPTY_TRACE_READER,
+    );
+    expect(v17.requireIndependentPostMutationValidation).toBeUndefined();
+    expect(v17.rejectOngoingActionCompletion).toBeUndefined();
+    expect(v17.control).not.toContain("INDEPENDENT VALIDATION");
   });
 
   test("v8 constrains missing explicit paths without exhausting legacy interventions", () => {
@@ -3276,6 +3316,150 @@ describe("workspace-progress orchestration", () => {
       text: scenario.run.text,
     });
     expect(scenario.counters).toEqual({ engineCalls: 7, liveToolCalls: 4 });
+    expect((await readTraceFile(replay.tracePath)).map(semanticEvent)).toEqual(events.map(semanticEvent));
+  });
+
+  test("v18 requires validation after a requested-path mutation and rejects ongoing final prose", async () => {
+    const dataDirectory = await temporaryDirectory("gapmeter-v18-validation-data-");
+    const replayDataDirectory = await temporaryDirectory("gapmeter-v18-validation-replay-");
+    const workspace = await temporaryDirectory("gapmeter-v18-validation-workspace-");
+    await initializeGitRepository(workspace);
+    const requests: ChatRequest[] = [];
+    let engineCalls = 0;
+    let liveToolCalls = 0;
+    const responses: ChatResponse[] = [
+      {
+        toolCalls: [{
+          name: "bash",
+          argsJson: JSON.stringify({
+            command:
+              'python3 -c "from pathlib import Path; '
+              + 'raise SystemExit(1) if False else None; '
+              + 'Path(\'answer.txt\').write_text(\'done\\n\')"',
+          }),
+          callId: "mutate-with-precondition",
+        }],
+        usage: { inputTokens: 10, outputTokens: 4 },
+        stopReason: "tool_use",
+        raw: { turn: 1 },
+      },
+      {
+        toolCalls: [{
+          name: "bash",
+          argsJson: JSON.stringify({
+            command:
+              'python3 -c "from pathlib import Path; '
+              + 'assert Path(\'answer.txt\').read_text() == \'done\\n\'"',
+          }),
+          callId: "independent-validation",
+        }],
+        usage: { inputTokens: 10, outputTokens: 4 },
+        stopReason: "tool_use",
+        raw: { turn: 2 },
+      },
+      {
+        text: "Confirming the result and verifying the final output now.",
+        usage: { inputTokens: 10, outputTokens: 8 },
+        stopReason: "end_turn",
+        raw: { turn: 3 },
+      },
+      {
+        text: "Created and independently validated answer.txt.",
+        usage: { inputTokens: 10, outputTokens: 6 },
+        stopReason: "end_turn",
+        raw: { turn: 4 },
+      },
+    ];
+    const engine: Engine = {
+      id: "v18-independent-validation-script",
+      model: "v18-independent-validation-script-1",
+      async chat(request): Promise<ChatResponse> {
+        requests.push(structuredClone(request));
+        const response = responses[engineCalls];
+        engineCalls += 1;
+        if (!response) throw new Error("Unexpected extra model call");
+        return response;
+      },
+    };
+    const bashTool = defineTool({
+      name: "bash",
+      description: "Mutate or validate the requested deliverable.",
+      sideEffect: "workspace",
+      progressRole: "possible_workspace_write",
+      inputSchema: z.object({ command: z.string() }).strict(),
+      execute: async (input, context) => {
+        liveToolCalls += 1;
+        if (input.command.includes("write_text")) {
+          await writeFile(join(context.workspace, "answer.txt"), "done\n", "utf8");
+          return { output: "exit_code: 0\nstdout:\nupdated\n" };
+        }
+        expect(await readFile(join(context.workspace, "answer.txt"), "utf8")).toBe("done\n");
+        return { output: "exit_code: 0\nstdout:\nvalidation passed\n" };
+      },
+    });
+    const orchestration = v18Config();
+    const instruction = "Write a file answer.txt containing exactly done followed by a newline.";
+    const session = await RunSession.create({
+      dataDirectory,
+      instruction,
+      engine: engine.id,
+      model: engine.model,
+      workspace,
+      resolvedConfig: {
+        params: { maxTokens: 1_000 },
+        limits: { maxTurns: 6 },
+        orchestration,
+      },
+    });
+    const checkpointManager = new GitCheckpointManager({
+      workspace,
+      runId: session.id,
+      dataDirectory,
+    });
+    const run = await new AgentRunner({
+      session,
+      engine,
+      tools: [bashTool],
+      workspace,
+      system: "Create and validate the requested workspace deliverable.",
+      instruction,
+      params: { maxTokens: 1_000 },
+      maxTurns: 6,
+      orchestration,
+      checkpointManager,
+    }).run();
+
+    expect(run).toMatchObject({
+      status: "completed",
+      turns: 4,
+      text: "Created and independently validated answer.txt.",
+    });
+    expect(engineCalls).toBe(4);
+    expect(liveToolCalls).toBe(2);
+    expect(requests[1]?.tools.map((tool) => tool.name)).toEqual(["bash"]);
+    expect(requests[2]?.tools).toEqual([]);
+    expect(requests[3]?.tools.map((tool) => tool.name)).toEqual(["bash"]);
+
+    const events = await readTraceFile(session.writer.path);
+    const ends = turnEnds(events);
+    expect(ends[0]).toMatchObject({
+      affirmativeValidationCompleted: false,
+      requiredDeliverablesSatisfied: true,
+    });
+    expect(ends[1]).toMatchObject({ affirmativeValidationCompleted: true });
+    expect(ends[2]).toMatchObject({
+      stopReason: UNRESOLVED_COMPLETION_RESPONSE_STOP_REASON,
+      affirmativeValidationCompleted: true,
+    });
+
+    const replay = await replayDeterministically({
+      sourceTracePath: session.writer.path,
+      targetDataDirectory: replayDataDirectory,
+      tools: [bashTool],
+    });
+    expect(replay.run).toMatchObject({ status: run.status, turns: run.turns, text: run.text });
+    expect(engineCalls).toBe(4);
+    expect(liveToolCalls).toBe(2);
     expect((await readTraceFile(replay.tracePath)).map(semanticEvent)).toEqual(events.map(semanticEvent));
   });
 });

@@ -21,6 +21,8 @@ export const SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY =
   "specification_anchored_multi_deliverable_v16" as const;
 export const TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY =
   "truncation_resilient_completion_recovery_v17" as const;
+export const INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY =
+  "independent_post_mutation_validation_v18" as const;
 
 export type WorkspaceProgressStrategy =
   | typeof LEGACY_WORKSPACE_PROGRESS_STRATEGY
@@ -39,7 +41,8 @@ export type WorkspaceProgressStrategy =
   | typeof WORKSPACE_PROGRESS_STRATEGY
   | typeof EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
   | typeof SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
-  | typeof TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY;
+  | typeof TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY
+  | typeof INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY;
 
 export interface WorkspaceProgressConfig {
   readonly strategy: WorkspaceProgressStrategy;
@@ -148,6 +151,10 @@ export interface OrchestrationPolicyDecision {
   readonly requireSpecificationAnchoredValidation?: boolean;
   /** v17: a truncated response-only completion may reopen bounded tool recovery around the preserved draft. */
   readonly recoverTruncatedFinalResponse?: boolean;
+  /** v18: requested-deliverable mutation and acceptance validation must occur in separate tool turns. */
+  readonly requireIndependentPostMutationValidation?: boolean;
+  /** v18: present-progressive work announcements are not completion responses. */
+  readonly rejectOngoingActionCompletion?: boolean;
   readonly rejectTextCompletion: boolean;
   readonly countsAsFinalizationIntervention: boolean;
   readonly haltReason?: string;
@@ -195,6 +202,7 @@ function validateConfig(config: WorkspaceProgressConfig): void {
     && config.strategy !== EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
     && config.strategy !== SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
     && config.strategy !== TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY
+    && config.strategy !== INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY
   ) {
     throw new TypeError(`Unsupported orchestration strategy: ${String(config.strategy)}`);
   }
@@ -233,6 +241,7 @@ function validateConfig(config: WorkspaceProgressConfig): void {
     || config.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
     || config.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
     || config.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY
+    || config.strategy === INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY
   ) {
     if (
       typeof config.validationTurnsAfterMutation !== "number"
@@ -265,6 +274,7 @@ function validateConfig(config: WorkspaceProgressConfig): void {
     || config.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
     || config.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
     || config.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY
+    || config.strategy === INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY
   ) {
     if (
       typeof config.validationMaxTokens !== "number"
@@ -354,6 +364,7 @@ export class WorkspaceProgressOrchestrationPolicy implements OrchestrationPolicy
       || this.#config.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
       || this.#config.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
       || this.#config.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY
+      || this.#config.strategy === INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY
     )
       && decision.toolMode === "direct_write_required"
       ? {
@@ -365,16 +376,23 @@ export class WorkspaceProgressOrchestrationPolicy implements OrchestrationPolicy
       this.#config.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
       || this.#config.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
       || this.#config.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY
+      || this.#config.strategy === INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY
     ) {
       const evidencePreservingDecision = this.#decideV15(ctx, guardedDecision);
       const specificationAnchoredDecision =
         this.#config.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
         || this.#config.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY
+        || this.#config.strategy === INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY
           ? this.#decideV16(evidencePreservingDecision)
           : evidencePreservingDecision;
-      return this.#config.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY
+      const truncationResilientDecision =
+        this.#config.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY
+        || this.#config.strategy === INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY
         ? { ...specificationAnchoredDecision, recoverTruncatedFinalResponse: true }
         : specificationAnchoredDecision;
+      return this.#config.strategy === INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY
+        ? this.#decideV18(truncationResilientDecision)
+        : truncationResilientDecision;
     }
     return guardedDecision;
   }
@@ -391,12 +409,26 @@ export class WorkspaceProgressOrchestrationPolicy implements OrchestrationPolicy
     };
   }
 
+  #decideV18(baseDecision: OrchestrationPolicyDecision): OrchestrationPolicyDecision {
+    const validationControlApplies = baseDecision.action === "continue"
+      && baseDecision.phase !== "final_response";
+    return {
+      ...baseDecision,
+      control: validationControlApplies
+        ? `${baseDecision.control}\nINDEPENDENT VALIDATION: a tool call that changes a requested deliverable cannot validate that same change. On a later turn, use a separate tool call that exercises the task's exact acceptance interface and exits nonzero on mismatch.`
+        : baseDecision.control,
+      requireIndependentPostMutationValidation: true,
+      rejectOngoingActionCompletion: true,
+    };
+  }
+
   #decideV15(
     ctx: OrchestrationPolicyContext,
     baseDecision: OrchestrationPolicyDecision,
   ): OrchestrationPolicyDecision {
     const truncationResilient =
-      this.#config.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY;
+      this.#config.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY
+      || this.#config.strategy === INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY;
     const recoveryPending = ctx.requiredDeliverablesSatisfied === true
       && (ctx.affirmativeValidationCompleted === true || truncationResilient)
       && ctx.consecutiveValidationFailureTurns === 0

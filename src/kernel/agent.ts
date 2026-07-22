@@ -23,6 +23,7 @@ import {
   COMMENT_AWARE_V12_STRATEGY,
   COMMAND_VALIDATION_V7_STRATEGY,
   EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY,
+  INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY,
   MATERIAL_DELIVERABLE_V10_STRATEGY,
   PATH_CONSTRAINED_V8_STRATEGY,
   PERIODIC_MATERIAL_V11_STRATEGY,
@@ -307,9 +308,13 @@ const INCOMPLETE_COMPLETION_PATTERNS = [
   /\b(?:next|now),?\s+(?:i|we)\s+(?:will|need\s+to|should)\b/i,
 ] as const;
 
-function responseIsIncomplete(text: string): boolean {
+const ONGOING_ACTION_COMPLETION_PATTERN =
+  /(?:^|[.!?]\s*)(?:confirming|verifying|validating|testing|checking|retesting|debugging|fixing|updating|implementing|investigating)\b/i;
+
+function responseIsIncomplete(text: string, rejectOngoingAction = false): boolean {
   return responseIdentifiesUnfinishedWork(text)
-    || INCOMPLETE_COMPLETION_PATTERNS.some((pattern) => pattern.test(text));
+    || INCOMPLETE_COMPLETION_PATTERNS.some((pattern) => pattern.test(text))
+    || (rejectOngoingAction && ONGOING_ACTION_COMPLETION_PATTERN.test(text));
 }
 
 function requestedDeliverablesTouchedByCall(
@@ -824,7 +829,8 @@ export class AgentRunner {
       || this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY
       || this.#options.orchestration?.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
       || this.#options.orchestration?.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
-      || this.#options.orchestration?.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY;
+      || this.#options.orchestration?.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY
+      || this.#options.orchestration?.strategy === INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY;
     const tracksRequestedDeliverables =
       this.#options.orchestration?.strategy === REQUESTED_DELIVERABLE_V5_STRATEGY
       || this.#options.orchestration?.strategy === VERIFIED_COMPLETION_V6_STRATEGY
@@ -838,7 +844,8 @@ export class AgentRunner {
       || this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY
       || this.#options.orchestration?.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
       || this.#options.orchestration?.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
-      || this.#options.orchestration?.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY;
+      || this.#options.orchestration?.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY
+      || this.#options.orchestration?.strategy === INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY;
     const tracksVerifiedCompletion =
       this.#options.orchestration?.strategy === VERIFIED_COMPLETION_V6_STRATEGY
       || this.#options.orchestration?.strategy === COMMAND_VALIDATION_V7_STRATEGY
@@ -851,7 +858,8 @@ export class AgentRunner {
       || this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY
       || this.#options.orchestration?.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
       || this.#options.orchestration?.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
-      || this.#options.orchestration?.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY;
+      || this.#options.orchestration?.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY
+      || this.#options.orchestration?.strategy === INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY;
     const requiresMaterialRequestedDeliverableProgress =
       this.#options.orchestration?.strategy === MATERIAL_DELIVERABLE_V10_STRATEGY
       || this.#options.orchestration?.strategy === PERIODIC_MATERIAL_V11_STRATEGY
@@ -860,28 +868,33 @@ export class AgentRunner {
       || this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY
       || this.#options.orchestration?.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
       || this.#options.orchestration?.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
-      || this.#options.orchestration?.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY;
+      || this.#options.orchestration?.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY
+      || this.#options.orchestration?.strategy === INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY;
     const usesCommentAwarePlaceholderDetection =
       this.#options.orchestration?.strategy === COMMENT_AWARE_V12_STRATEGY
       || this.#options.orchestration?.strategy === TREE_VERIFIED_V13_STRATEGY
       || this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY
       || this.#options.orchestration?.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
       || this.#options.orchestration?.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
-      || this.#options.orchestration?.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY;
+      || this.#options.orchestration?.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY
+      || this.#options.orchestration?.strategy === INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY;
     const requiresActualRequestedDeliverableChange =
       this.#options.orchestration?.strategy === TREE_VERIFIED_V13_STRATEGY
       || this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY
       || this.#options.orchestration?.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
       || this.#options.orchestration?.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
-      || this.#options.orchestration?.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY;
+      || this.#options.orchestration?.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY
+      || this.#options.orchestration?.strategy === INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY;
     const rejectsAllCommentOnlyRequestedDeliverableContent =
       this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY
       || this.#options.orchestration?.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
       || this.#options.orchestration?.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
-      || this.#options.orchestration?.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY;
+      || this.#options.orchestration?.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY
+      || this.#options.orchestration?.strategy === INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY;
     const usesSpecificationAnchoredValidation =
       this.#options.orchestration?.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
-      || this.#options.orchestration?.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY;
+      || this.#options.orchestration?.strategy === TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY
+      || this.#options.orchestration?.strategy === INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY;
     const requestedDeliverables = tracksRequestedDeliverables
       ? extractRequestedDeliverables(this.#options.instruction, session.workspace, {
           includeDirectPathDirectives: usesSpecificationAnchoredValidation,
@@ -1107,6 +1120,18 @@ export class AgentRunner {
                     : {
                         requireSpecificationAnchoredValidation:
                           orchestration.requireSpecificationAnchoredValidation,
+                      }),
+                  ...(orchestration.requireIndependentPostMutationValidation === undefined
+                    ? {}
+                    : {
+                        requireIndependentPostMutationValidation:
+                          orchestration.requireIndependentPostMutationValidation,
+                      }),
+                  ...(orchestration.rejectOngoingActionCompletion === undefined
+                    ? {}
+                    : {
+                        rejectOngoingActionCompletion:
+                          orchestration.rejectOngoingActionCompletion,
                       }),
                   ...(orchestration.deferTextCompletionToFinalResponse === undefined
                     ? {}
@@ -1351,7 +1376,10 @@ export class AgentRunner {
           && completionText !== undefined
           && (
             orchestration.rejectIncompleteCompletion === true
-              ? responseIsIncomplete(completionText)
+              ? responseIsIncomplete(
+                  completionText,
+                  orchestration.rejectOngoingActionCompletion === true,
+                )
               : responseIdentifiesUnfinishedWork(completionText)
           )
         ) {
@@ -1528,6 +1556,10 @@ export class AgentRunner {
         requestedDeliverableChangedThisTurn ||= requestedDeliverables.length === 0
           && workspaceChangedThisTurn;
         if (requestedDeliverableChangedThisTurn) affirmativeValidationCompleted = false;
+        const mutationInvalidatesSameTurnValidation =
+          orchestration?.requireIndependentPostMutationValidation === true
+          && requestedDeliverableChangedThisTurn;
+        if (mutationInvalidatesSameTurnValidation) affirmativeValidationEvidenceThisTurn = false;
         if (affirmativeValidationEvidenceThisTurn) affirmativeValidationCompleted = true;
       }
       const qualifyingWorkspaceProgress = tracksRequestedDeliverables

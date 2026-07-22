@@ -21,7 +21,7 @@ import type { EventPayload, KernelEvent } from "../kernel/events.ts";
 import { RunSession } from "../kernel/run.ts";
 import { readTraceFile } from "../kernel/trace.ts";
 import {
-  TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY,
+  INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY,
   type WorkspaceProgressConfig,
 } from "../policies/orchestration.ts";
 import { toolRegistry } from "../tools/registry.ts";
@@ -213,7 +213,7 @@ export function resolvedContextConfig(
 
 export function resolvedWorkspaceProgressConfig(): WorkspaceProgressConfig {
   return {
-    strategy: TRUNCATION_RESILIENT_RECOVERY_V17_STRATEGY,
+    strategy: INDEPENDENT_POST_MUTATION_VALIDATION_V18_STRATEGY,
     completionRequiresWorkspaceChange: true,
     draftAfterNoProgressTurns: 2,
     draftAtUsdPct: 0.25,
