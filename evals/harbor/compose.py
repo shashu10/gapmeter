@@ -496,6 +496,7 @@ def resolve_run(
         dependency_cache_dir is not None,
     )
     resolved["jobs_dir"] = str(selected_jobs_dir)
+    resolved["agent_timeout_multiplier"] = 4.0
     agent_kwargs: dict[str, Any] = {
         "engine_id": profile.id,
         "max_turns": resolved_turns,

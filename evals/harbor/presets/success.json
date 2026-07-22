@@ -3,5 +3,5 @@
   "name": "success",
   "max_turns": 128,
   "max_tokens": "profile",
-  "max_usd": 1000.0
+  "max_usd": 5.0
 }
