@@ -79,6 +79,50 @@ The pinned Harbor run uses Gapmeter's default context and workspace-progress
 policies. It remains one hardened integration smoke—not a baseline-versus-policy
 comparison or a published benchmark row.
 
+### Optional Harbor dependency cache
+
+Add `--cache-dependencies` to a Harbor runner command only when repeated trials
+install large Python dependencies. The default cache is shared across
+Terminal-Bench tasks, engine profiles, and models; it is not one cache per task.
+Compatible tasks can therefore reuse the same exact package versions and
+uv-managed Python runtime:
+
+```sh
+npx bun run eval:harbor -- \
+  --engine grok-4.5 \
+  --preset success-responsive \
+  --task terminal-bench/torch-tensor-parallelism \
+  --cache-dependencies \
+  --analyze
+```
+
+The two default host locations are
+`~/.cache/harbor/uv-linux-amd64` for packages and its
+`~/.cache/harbor/uv-linux-amd64-python` sibling for Python installations. They
+remain outside Git. Different package or Python versions accumulate over time,
+so ML and CUDA workloads can make this cache several gigabytes or more. Skip
+`--cache-dependencies` for one-off runs, and check its size occasionally:
+
+```sh
+du -sh ~/.cache/harbor/uv-linux-amd64 \
+  ~/.cache/harbor/uv-linux-amd64-python
+```
+
+When it grows too large, wait for all Harbor jobs to finish, then clean the
+package cache and managed Python installations. The next cached run will simply
+download what it needs again:
+
+```sh
+uv cache clean --cache-dir ~/.cache/harbor/uv-linux-amd64
+uv python uninstall --all \
+  --install-dir ~/.cache/harbor/uv-linux-amd64-python
+```
+
+The cache is writable by benchmark code. Do not store secrets in either
+directory; remove both caches after running tasks you do not trust. See the
+[benchmarking guide](docs/benchmarking.md) for the complete behavior and safety
+notes.
+
 The v0.1 workspace jail is containment-lite, not an operating-system sandbox.
 Do not run untrusted shell tasks directly on a host; benchmark execution belongs
 inside Harbor containers. See [docs/security.md](docs/security.md).
