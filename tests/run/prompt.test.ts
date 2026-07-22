@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -82,5 +82,21 @@ describe("local agent guidance", () => {
     } finally {
       await rm(directory, { recursive: true, force: true });
     }
+  });
+
+  test("keeps specification-derived interface validation in the removable benchmark fragment", async () => {
+    const fragmentPath = join(process.cwd(), "evals/harbor/prompts/terminal-bench.md");
+    const fragment = await readFile(fragmentPath, "utf8");
+    const resolved = await resolveSystemPrompt({
+      engineId: "grok-4.5",
+      systemPromptFragmentPaths: [fragmentPath],
+    });
+
+    expect(fragment).toContain("public identifier");
+    expect(fragment).toContain("immutable literal");
+    expect(fragment).toContain("independently from the original task text");
+    expect(fragment).toContain("do not derive their identifiers or arguments from your generated schemas");
+    expect(DEFAULT_LOCAL_SYSTEM_PROMPT).not.toContain("generated schemas");
+    expect(resolved.content).toContain(fragment.trim());
   });
 });

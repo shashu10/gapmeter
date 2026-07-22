@@ -17,6 +17,8 @@ export const TREE_VERIFIED_V13_STRATEGY = "tree_verified_periodic_requested_path
 export const WORKSPACE_PROGRESS_STRATEGY = "guarded_material_requested_path_progress_v14" as const;
 export const EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY =
   "evidence_preserving_completion_recovery_v15" as const;
+export const SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY =
+  "specification_anchored_multi_deliverable_v16" as const;
 
 export type WorkspaceProgressStrategy =
   | typeof LEGACY_WORKSPACE_PROGRESS_STRATEGY
@@ -33,7 +35,8 @@ export type WorkspaceProgressStrategy =
   | typeof COMMENT_AWARE_V12_STRATEGY
   | typeof TREE_VERIFIED_V13_STRATEGY
   | typeof WORKSPACE_PROGRESS_STRATEGY
-  | typeof EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY;
+  | typeof EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
+  | typeof SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY;
 
 export interface WorkspaceProgressConfig {
   readonly strategy: WorkspaceProgressStrategy;
@@ -138,6 +141,8 @@ export interface OrchestrationPolicyDecision {
   readonly requireMaterialRequestedDeliverableProgress?: boolean;
   /** v15: unresolved completion prose opens bounded tool recovery without invalidating prior validation. */
   readonly preserveValidationOnUnresolvedCompletion?: boolean;
+  /** v16: preserve literal task identifiers and derive acceptance calls independently from the implementation. */
+  readonly requireSpecificationAnchoredValidation?: boolean;
   readonly rejectTextCompletion: boolean;
   readonly countsAsFinalizationIntervention: boolean;
   readonly haltReason?: string;
@@ -183,6 +188,7 @@ function validateConfig(config: WorkspaceProgressConfig): void {
     && config.strategy !== TREE_VERIFIED_V13_STRATEGY
     && config.strategy !== WORKSPACE_PROGRESS_STRATEGY
     && config.strategy !== EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
+    && config.strategy !== SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
   ) {
     throw new TypeError(`Unsupported orchestration strategy: ${String(config.strategy)}`);
   }
@@ -219,6 +225,7 @@ function validateConfig(config: WorkspaceProgressConfig): void {
     || config.strategy === TREE_VERIFIED_V13_STRATEGY
     || config.strategy === WORKSPACE_PROGRESS_STRATEGY
     || config.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
+    || config.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
   ) {
     if (
       typeof config.validationTurnsAfterMutation !== "number"
@@ -249,6 +256,7 @@ function validateConfig(config: WorkspaceProgressConfig): void {
     || config.strategy === TREE_VERIFIED_V13_STRATEGY
     || config.strategy === WORKSPACE_PROGRESS_STRATEGY
     || config.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
+    || config.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
   ) {
     if (
       typeof config.validationMaxTokens !== "number"
@@ -336,6 +344,7 @@ export class WorkspaceProgressOrchestrationPolicy implements OrchestrationPolicy
     const guardedDecision = (
       this.#config.strategy === WORKSPACE_PROGRESS_STRATEGY
       || this.#config.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
+      || this.#config.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
     )
       && decision.toolMode === "direct_write_required"
       ? {
@@ -343,10 +352,28 @@ export class WorkspaceProgressOrchestrationPolicy implements OrchestrationPolicy
           control: `${decision.control}\nWRITE GUARD: a comment-only scratch note is not an implementation and will be rejected before it can replace the existing requested deliverable. Submit substantive deliverable content on this turn.`,
         }
       : decision;
-    if (this.#config.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY) {
-      return this.#decideV15(ctx, guardedDecision);
+    if (
+      this.#config.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
+      || this.#config.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
+    ) {
+      const evidencePreservingDecision = this.#decideV15(ctx, guardedDecision);
+      return this.#config.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
+        ? this.#decideV16(evidencePreservingDecision)
+        : evidencePreservingDecision;
     }
     return guardedDecision;
+  }
+
+  #decideV16(baseDecision: OrchestrationPolicyDecision): OrchestrationPolicyDecision {
+    const anchorsApply = baseDecision.action === "continue"
+      && baseDecision.phase !== "final_response";
+    return {
+      ...baseDecision,
+      control: anchorsApply
+        ? `${baseDecision.control}\nSPECIFICATION ANCHOR: treat every literal public identifier, field or parameter name, path, version, port, command, and invocation in the original task as an immutable acceptance criterion. Copy their spelling exactly; do not rename or normalize them. Build validation calls independently from the original task text, not from generated code, schemas, stubs, or implementation choices.`
+        : baseDecision.control,
+      requireSpecificationAnchoredValidation: true,
+    };
   }
 
   #decideV15(

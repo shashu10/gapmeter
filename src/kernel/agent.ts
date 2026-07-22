@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { isAbsolute, relative, resolve, sep } from "node:path";
+import { resolve } from "node:path";
 import type {
   ChatResponse,
   Engine,
@@ -28,6 +28,7 @@ import {
   PERIODIC_MATERIAL_V11_STRATEGY,
   POST_DRAFT_REWRITE_V9_STRATEGY,
   REQUESTED_DELIVERABLE_V5_STRATEGY,
+  SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY,
   TREE_VERIFIED_V13_STRATEGY,
   VERIFIED_COMPLETION_V6_STRATEGY,
   VALIDATION_EVIDENCE_V4_STRATEGY,
@@ -47,6 +48,10 @@ import type { Cost, EventPayload, KernelEvent, MessageRef, StoredContent } from 
 import type { Checkpoint, CheckpointProvider } from "./checkpoint.ts";
 import type { RunSession } from "./run.ts";
 import { readTraceFile } from "./trace.ts";
+import {
+  extractRequestedDeliverables,
+  type RequestedDeliverable,
+} from "./requested-deliverables.ts";
 
 export interface AgentRunnerOptions {
   session: RunSession;
@@ -299,45 +304,6 @@ const INCOMPLETE_COMPLETION_PATTERNS = [
 function responseIsIncomplete(text: string): boolean {
   return responseIdentifiesUnfinishedWork(text)
     || INCOMPLETE_COMPLETION_PATTERNS.some((pattern) => pattern.test(text));
-}
-
-interface RequestedDeliverable {
-  displayPath: string;
-  absolutePath: string;
-}
-
-function pathIsWithin(parent: string, candidate: string): boolean {
-  const path = relative(parent, candidate);
-  return path === "" || (!path.startsWith(`..${sep}`) && path !== ".." && !isAbsolute(path));
-}
-
-function extractRequestedDeliverables(instruction: string, workspace: string): RequestedDeliverable[] {
-  const patterns = [
-    /\b(?:write|create|produce|generate|modify|update|implement|fix)\s+(?:an?\s+|the\s+)?(?:new\s+)?(?:file|directory|folder)\s+(?:(?:called|named|at)\s+)?[`'"]?([/A-Za-z0-9_.-]+)[`'"]?/gi,
-    /\b(?:save|write|create|produce|generate)\b[^.\n]{0,100}?\b(?:to|in|at)\s+[`'"]?((?:\/app\/|\.\/)?[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*)[`'"]?/gi,
-  ] as const;
-  const root = resolve(workspace);
-  const deliverables = new Map<string, RequestedDeliverable>();
-  for (const pattern of patterns) {
-    for (const match of instruction.matchAll(pattern)) {
-      const raw = match[1]?.replace(/[),.;:]+$/u, "");
-      if (!raw || raw === "." || raw === "..") continue;
-      let absolutePath: string;
-      if (raw === "/app") {
-        absolutePath = root;
-      } else if (raw.startsWith("/app/")) {
-        absolutePath = resolve(root, raw.slice("/app/".length));
-      } else if (isAbsolute(raw)) {
-        absolutePath = resolve(raw);
-      } else {
-        absolutePath = resolve(root, raw.replace(/^\.\//u, ""));
-      }
-      if (!pathIsWithin(root, absolutePath) || absolutePath === root) continue;
-      const displayPath = relative(root, absolutePath).split(sep).join("/");
-      deliverables.set(absolutePath, { displayPath, absolutePath });
-    }
-  }
-  return [...deliverables.values()];
 }
 
 function requestedDeliverablesTouchedByCall(
@@ -843,7 +809,8 @@ export class AgentRunner {
       || this.#options.orchestration?.strategy === COMMENT_AWARE_V12_STRATEGY
       || this.#options.orchestration?.strategy === TREE_VERIFIED_V13_STRATEGY
       || this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY
-      || this.#options.orchestration?.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY;
+      || this.#options.orchestration?.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
+      || this.#options.orchestration?.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY;
     const tracksRequestedDeliverables =
       this.#options.orchestration?.strategy === REQUESTED_DELIVERABLE_V5_STRATEGY
       || this.#options.orchestration?.strategy === VERIFIED_COMPLETION_V6_STRATEGY
@@ -855,7 +822,8 @@ export class AgentRunner {
       || this.#options.orchestration?.strategy === COMMENT_AWARE_V12_STRATEGY
       || this.#options.orchestration?.strategy === TREE_VERIFIED_V13_STRATEGY
       || this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY
-      || this.#options.orchestration?.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY;
+      || this.#options.orchestration?.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
+      || this.#options.orchestration?.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY;
     const tracksVerifiedCompletion =
       this.#options.orchestration?.strategy === VERIFIED_COMPLETION_V6_STRATEGY
       || this.#options.orchestration?.strategy === COMMAND_VALIDATION_V7_STRATEGY
@@ -866,28 +834,37 @@ export class AgentRunner {
       || this.#options.orchestration?.strategy === COMMENT_AWARE_V12_STRATEGY
       || this.#options.orchestration?.strategy === TREE_VERIFIED_V13_STRATEGY
       || this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY
-      || this.#options.orchestration?.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY;
+      || this.#options.orchestration?.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
+      || this.#options.orchestration?.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY;
     const requiresMaterialRequestedDeliverableProgress =
       this.#options.orchestration?.strategy === MATERIAL_DELIVERABLE_V10_STRATEGY
       || this.#options.orchestration?.strategy === PERIODIC_MATERIAL_V11_STRATEGY
       || this.#options.orchestration?.strategy === COMMENT_AWARE_V12_STRATEGY
       || this.#options.orchestration?.strategy === TREE_VERIFIED_V13_STRATEGY
       || this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY
-      || this.#options.orchestration?.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY;
+      || this.#options.orchestration?.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
+      || this.#options.orchestration?.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY;
     const usesCommentAwarePlaceholderDetection =
       this.#options.orchestration?.strategy === COMMENT_AWARE_V12_STRATEGY
       || this.#options.orchestration?.strategy === TREE_VERIFIED_V13_STRATEGY
       || this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY
-      || this.#options.orchestration?.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY;
+      || this.#options.orchestration?.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
+      || this.#options.orchestration?.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY;
     const requiresActualRequestedDeliverableChange =
       this.#options.orchestration?.strategy === TREE_VERIFIED_V13_STRATEGY
       || this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY
-      || this.#options.orchestration?.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY;
+      || this.#options.orchestration?.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
+      || this.#options.orchestration?.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY;
     const rejectsAllCommentOnlyRequestedDeliverableContent =
       this.#options.orchestration?.strategy === WORKSPACE_PROGRESS_STRATEGY
-      || this.#options.orchestration?.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY;
+      || this.#options.orchestration?.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
+      || this.#options.orchestration?.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY;
+    const usesSpecificationAnchoredValidation =
+      this.#options.orchestration?.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY;
     const requestedDeliverables = tracksRequestedDeliverables
-      ? extractRequestedDeliverables(this.#options.instruction, session.workspace)
+      ? extractRequestedDeliverables(this.#options.instruction, session.workspace, {
+          includeDirectPathDirectives: usesSpecificationAnchoredValidation,
+        })
       : [];
     const emptyCompletionRetryLimit = this.#options.orchestration?.emptyCompletionRetries ?? 0;
     const recordsEmptyCompletionRetries = this.#options.orchestration?.emptyCompletionRetries !== undefined;
@@ -1103,6 +1080,12 @@ export class AgentRunner {
                     : {
                         preserveValidationOnUnresolvedCompletion:
                           orchestration.preserveValidationOnUnresolvedCompletion,
+                      }),
+                  ...(orchestration.requireSpecificationAnchoredValidation === undefined
+                    ? {}
+                    : {
+                        requireSpecificationAnchoredValidation:
+                          orchestration.requireSpecificationAnchoredValidation,
                       }),
                   ...(orchestration.deferTextCompletionToFinalResponse === undefined
                     ? {}

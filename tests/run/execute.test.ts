@@ -312,7 +312,7 @@ describe("executeLocalRun", () => {
         charsPerToken: 3.6,
       },
       orchestration: {
-        strategy: "evidence_preserving_completion_recovery_v15",
+        strategy: "specification_anchored_multi_deliverable_v16",
         completionRequiresWorkspaceChange: true,
         draftAfterNoProgressTurns: 2,
         draftAtUsdPct: 0.25,

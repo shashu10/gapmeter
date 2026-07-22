@@ -34,6 +34,7 @@ import {
   PERIODIC_MATERIAL_V11_STRATEGY,
   POST_DRAFT_REWRITE_V9_STRATEGY,
   REQUESTED_DELIVERABLE_V5_STRATEGY,
+  SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY,
   TREE_VERIFIED_V13_STRATEGY,
   VERIFIED_COMPLETION_V6_STRATEGY,
   VALIDATION_EVIDENCE_V4_STRATEGY,
@@ -200,6 +201,14 @@ function v15Config(overrides: Partial<WorkspaceProgressConfig> = {}): WorkspaceP
   return {
     ...v14Config(),
     strategy: EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY,
+    ...overrides,
+  };
+}
+
+function v16Config(overrides: Partial<WorkspaceProgressConfig> = {}): WorkspaceProgressConfig {
+  return {
+    ...v15Config(),
+    strategy: SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY,
     ...overrides,
   };
 }
@@ -787,6 +796,37 @@ describe("workspace-progress orchestration policy", () => {
     }), EMPTY_TRACE_READER);
     expect(v14).toMatchObject({ phase: "final_response", toolMode: "none" });
     expect(v14.preserveValidationOnUnresolvedCompletion).toBeUndefined();
+  });
+
+  test("v16 anchors implementation and validation to literal task interfaces without changing v15", () => {
+    const context = policyContext({
+      requiredDeliverablesSatisfied: true,
+      requiredDeliverablePaths: ["service.proto", "server.py"],
+      affirmativeValidationCompleted: false,
+      tools: [
+        { name: "bash", progressRole: "possible_workspace_write" },
+        { name: "write_file", progressRole: "direct_workspace_write" },
+      ],
+    });
+    const v16 = new WorkspaceProgressOrchestrationPolicy(v16Config()).decide(
+      context,
+      EMPTY_TRACE_READER,
+    );
+    expect(v16).toMatchObject({
+      phase: "work",
+      requireSpecificationAnchoredValidation: true,
+      preserveValidationOnUnresolvedCompletion: true,
+    });
+    expect(v16.control).toContain("SPECIFICATION ANCHOR");
+    expect(v16.control).toContain("Copy their spelling exactly");
+    expect(v16.control).toContain("not from generated code, schemas, stubs, or implementation choices");
+
+    const v15 = new WorkspaceProgressOrchestrationPolicy(v15Config()).decide(
+      context,
+      EMPTY_TRACE_READER,
+    );
+    expect(v15.requireSpecificationAnchoredValidation).toBeUndefined();
+    expect(v15.control).not.toContain("SPECIFICATION ANCHOR");
   });
 
   test("v8 constrains missing explicit paths without exhausting legacy interventions", () => {
@@ -2948,6 +2988,156 @@ describe("workspace-progress orchestration", () => {
     expect(replay.run).toMatchObject({ status: run.status, turns: run.turns, text: run.text });
     expect(engineCalls).toBe(7);
     expect(liveToolCalls).toBe(5);
+    expect((await readTraceFile(replay.tracePath)).map(semanticEvent)).toEqual(events.map(semanticEvent));
+  });
+
+  test("v16 tracks every concrete directive path and replays specification-anchored validation", async () => {
+    const dataDirectory = await temporaryDirectory("gapmeter-v16-data-");
+    const replayDataDirectory = await temporaryDirectory("gapmeter-v16-replay-");
+    const workspace = await temporaryDirectory("gapmeter-v16-workspace-");
+    await initializeGitRepository(workspace);
+    const instruction = [
+      "Create a file /app/service.proto containing the public protocol.",
+      "Create /app/server.py, in which you implement the service.",
+      "The existing /app/reference.json is input data, not an output.",
+    ].join("\n");
+    const requests: ChatRequest[] = [];
+    let engineCalls = 0;
+    let liveToolCalls = 0;
+    const responses: ChatResponse[] = [
+      {
+        toolCalls: [
+          {
+            name: "write_file",
+            argsJson: JSON.stringify({ path: "/app/service.proto", content: "service Example {}\n" }),
+            callId: "write-protocol",
+          },
+          {
+            name: "write_file",
+            argsJson: JSON.stringify({ path: "/app/server.py", content: "class Server:\n    pass\n" }),
+            callId: "write-server",
+          },
+        ],
+        usage: { inputTokens: 10, outputTokens: 10 },
+        stopReason: "tool_use",
+        raw: { turn: 1 },
+      },
+      {
+        toolCalls: [{
+          name: "bash",
+          argsJson: JSON.stringify({
+            command:
+              "python3 -c \"from pathlib import Path; assert 'Example' in Path('service.proto').read_text(); assert 'Server' in Path('server.py').read_text()\"",
+          }),
+          callId: "validate-literal-interface",
+        }],
+        usage: { inputTokens: 10, outputTokens: 5 },
+        stopReason: "tool_use",
+        raw: { turn: 2 },
+      },
+      {
+        text: "Created and validated both requested service artifacts.",
+        usage: { inputTokens: 10, outputTokens: 5 },
+        stopReason: "end_turn",
+        raw: { turn: 3 },
+      },
+    ];
+    const engine: Engine = {
+      id: "v16-multi-output-script",
+      model: "v16-multi-output-script-1",
+      async chat(request): Promise<ChatResponse> {
+        requests.push(structuredClone(request));
+        const response = responses[engineCalls];
+        engineCalls += 1;
+        if (!response) throw new Error("Unexpected extra model call");
+        return response;
+      },
+    };
+    const writeTool = defineTool({
+      name: "write_file",
+      description: "Write a persistent workspace file.",
+      sideEffect: "workspace",
+      progressRole: "direct_workspace_write",
+      inputSchema: z.object({ path: z.string(), content: z.string() }).strict(),
+      execute: async (input, context) => {
+        liveToolCalls += 1;
+        const path = input.path.startsWith("/app/") ? input.path.slice("/app/".length) : input.path;
+        await writeFile(join(context.workspace, path), input.content, "utf8");
+        return { output: `Wrote ${path}` };
+      },
+    });
+    const bashTool = defineTool({
+      name: "bash",
+      description: "Validate the requested artifacts.",
+      sideEffect: "none",
+      progressRole: "none",
+      inputSchema: z.object({ command: z.string() }).strict(),
+      execute: async () => {
+        liveToolCalls += 1;
+        return { output: "exit_code: 0\nstdout:\nALL_ASSERTIONS_PASSED\n" };
+      },
+    });
+    const orchestration = v16Config();
+    const session = await RunSession.create({
+      dataDirectory,
+      instruction,
+      engine: engine.id,
+      model: engine.model,
+      workspace,
+      resolvedConfig: {
+        params: { maxTokens: 1_000 },
+        limits: { maxTurns: 5 },
+        orchestration,
+      },
+    });
+    const tools = [bashTool, writeTool];
+    const checkpointManager = new GitCheckpointManager({
+      workspace,
+      runId: session.id,
+      dataDirectory,
+    });
+    const run = await new AgentRunner({
+      session,
+      engine,
+      tools,
+      workspace,
+      system: "Implement the exact public interface from the task.",
+      instruction,
+      params: { maxTokens: 1_000 },
+      maxTurns: 5,
+      orchestration,
+      checkpointManager,
+    }).run();
+
+    expect(run).toMatchObject({
+      status: "completed",
+      turns: 3,
+      text: "Created and validated both requested service artifacts.",
+    });
+    expect(engineCalls).toBe(3);
+    expect(liveToolCalls).toBe(3);
+    const events = await readTraceFile(session.writer.path);
+    const modelRequests = events.filter(
+      (event): event is KernelEvent<EventPayload<"model.request">> => event.type === "model.request",
+    );
+    expect(modelRequests[0]?.payload.orchestration).toMatchObject({
+      requiredDeliverablePaths: ["service.proto", "server.py"],
+      requireSpecificationAnchoredValidation: true,
+    });
+    expect(JSON.stringify(requests[0]?.messages)).toContain("SPECIFICATION ANCHOR");
+    expect(turnEnds(events)[0]).toMatchObject({
+      requiredDeliverablesSatisfied: true,
+      satisfiedDeliverablePaths: ["server.py", "service.proto"],
+    });
+
+    const replay = await replayDeterministically({
+      sourceTracePath: session.writer.path,
+      targetDataDirectory: replayDataDirectory,
+      tools,
+    });
+    expect(replay.run).toMatchObject({ status: run.status, turns: run.turns, text: run.text });
+    expect(engineCalls).toBe(3);
+    expect(liveToolCalls).toBe(3);
     expect((await readTraceFile(replay.tracePath)).map(semanticEvent)).toEqual(events.map(semanticEvent));
   });
 

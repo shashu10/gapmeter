@@ -21,7 +21,7 @@ import type { EventPayload, KernelEvent } from "../kernel/events.ts";
 import { RunSession } from "../kernel/run.ts";
 import { readTraceFile } from "../kernel/trace.ts";
 import {
-  EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY,
+  SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY,
   type WorkspaceProgressConfig,
 } from "../policies/orchestration.ts";
 import { toolRegistry } from "../tools/registry.ts";
@@ -213,7 +213,7 @@ export function resolvedContextConfig(
 
 export function resolvedWorkspaceProgressConfig(): WorkspaceProgressConfig {
   return {
-    strategy: EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY,
+    strategy: SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY,
     completionRequiresWorkspaceChange: true,
     draftAfterNoProgressTurns: 2,
     draftAtUsdPct: 0.25,

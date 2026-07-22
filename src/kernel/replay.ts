@@ -14,6 +14,7 @@ import {
   PERIODIC_MATERIAL_V11_STRATEGY,
   POST_DRAFT_REWRITE_V9_STRATEGY,
   REQUESTED_DELIVERABLE_V5_STRATEGY,
+  SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY,
   TREE_VERIFIED_V13_STRATEGY,
   VERIFIED_COMPLETION_V6_STRATEGY,
   VALIDATION_EVIDENCE_V4_STRATEGY,
@@ -235,7 +236,8 @@ function recordedOrchestrationConfig(
 ): WorkspaceProgressConfig | undefined {
   const value = recordValue(resolvedConfig.orchestration);
   return (
-    value?.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
+    value?.strategy === SPECIFICATION_ANCHORED_VALIDATION_V16_STRATEGY
+    || value?.strategy === EVIDENCE_PRESERVING_COMPLETION_V15_STRATEGY
     || value?.strategy === WORKSPACE_PROGRESS_STRATEGY
     || value?.strategy === TREE_VERIFIED_V13_STRATEGY
     || value?.strategy === COMMENT_AWARE_V12_STRATEGY
